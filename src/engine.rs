@@ -526,8 +526,8 @@ impl Engine {
         }
         match last {
             Some(m) => {
-                let t: String = m.text.replace('\n', " ").chars().take(60).collect();
-                if dm.unread { format!("• {t}") } else { t }
+                // The sidebar marks unread chats with a dot of its own.
+                m.text.replace('\n', " ").chars().take(60).collect()
             }
             None => {
                 if bot.label.is_empty() {

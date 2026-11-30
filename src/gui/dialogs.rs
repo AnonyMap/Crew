@@ -582,8 +582,12 @@ impl CrewApp {
             ui.add_space(8.0);
             let o = &mut self.onboarding;
             let mut finish = false;
+            let avail = ui.available_width();
+            let col = avail.min(680.0);
+            ui.horizontal(|ui| {
+            ui.add_space(((avail - col) / 2.0).max(0.0));
             ui.vertical(|ui| {
-                ui.set_max_width(680.0);
+                ui.set_width(col);
                 match o.step {
                     0 => {
                         ui.label(RichText::new("Where should Hermes run?").strong().size(18.0));
@@ -682,6 +686,7 @@ impl CrewApp {
                         finish = true;
                     }
                 });
+            });
             });
             if finish {
                 self.finish_onboarding();
