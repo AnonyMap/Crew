@@ -1,0 +1,46 @@
+name: Release AppImage
+
+# Push a tag like v0.1.0 to build the AppImage and attach it to a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install zig, cargo-zigbuild, appimagetool and smoke-test tools
+        run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+          sudo apt-get update && sudo apt-get install -y xvfb python3-xlib imagemagick binutils
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
+          python3 -m venv /tmp/hermes && /tmp/hermes/bin/pip install -q "hermes-agent[messaging,cron,mcp]==0.19.0"
+      - name: Build (glibc 2.31 floor)
+        run: packaging/build-appimage.sh
+      - name: Smoke test the AppImage (real Hermes + official container image)
+        env:
+          SMOKE_HERMES: /tmp/hermes/bin/hermes
+          SMOKE_IMAGE: nousresearch/hermes-agent:latest
+        run: packaging/smoke.sh dist/Crew-*-x86_64.AppImage smoke-artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-appimage
+          path: |
+            dist/*.AppImage
+            smoke-artifacts/*.png
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.AppImage
+          generate_release_notes: true

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Crew
+GenericName=AI Teammates
+Comment=A team of always-on bots on Hermes Agent
+Exec=crew
+Icon=crew
+Terminal=false
+Categories=Utility;Office;Development;
+Keywords=AI;agents;bots;Hermes;Grok;team;assistant;
+StartupWMClass=crew

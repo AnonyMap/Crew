@@ -1,0 +1,157 @@
+# Crew — plan and status
+
+Crew is a Rust desktop app (one AppImage) that gives Hermes Agent the shape of xAI's **Grok Bot**: a team
+of named, always-on bots, each with one job and its own memory, coordinated by a primary bot, that hand
+work to each other, share group chats, run routines and ask you only for approvals and judgment calls.
+It reuses Mercury's stack (eframe/egui 0.37, egui_kittest, rustls, bundled SQLite, cargo-zigbuild with a
+glibc 2.31 floor, the AppImage scripts) but is a different product: Mercury re-implements one Hermes agent
+in Rust; Crew orchestrates many real Hermes agents.
+
+## 1. What Grok Bot is (research, 2026-11-30)
+
+Grok Bot (beta since 2026-08-11) is xAI's agent product, separate from the Grok chatbot. From xAI's
+announcement and the docs at docs.x.ai/grok-bot:
+
+* **Bots, not chats, are the unit.** Each Bot has a name, a label/title, a picture (a character built from
+  one of eight shapes and a colour, or generated/uploaded), and a job. Personal Bots learn their job in
+  chat; Team Bots keep a description. Up to 50 Bots and group chats combined.
+* **Primary Bot** (chief of staff, starred in the sidebar) is the main contact, coordinates specialist
+  Bots, and checks in on its own with offers it doesn't act on until you agree.
+* **Specialisation**: a Bot is defined by one job; its sources, schedule and approval needs follow from it,
+  and its memory accumulates around it. New Bots are created when a kind of request keeps recurring.
+* **Shared cloud computer** (browser, terminal, files in `/workspace`) for all Bots; each Bot has its own
+  screen, one computer task at a time; not a security boundary.
+* **Messaging**: DMs from desktop/phone, @mentions, replies, reactions, "Stop now", new messages take
+  priority over background work.
+* **Group chats** of 2–6 Bots: unaddressed messages let Bots decide who answers; @mention one, several, or
+  @everyone; Bots message each other and pass work; approvals don't appear in groups.
+* **Handoffs**: asynchronous Bot-to-Bot messages with answers coming back; Bots nudge stalled handoffs;
+  stopping a Bot stops what it started.
+* **Approvals / Auto-review**: model-based review of every command and tool use; cards with Allow once /
+  Always allow / Deny and warnings; custom rules (Allow automatically / Ask first, 20 each, 1,000 chars,
+  Ask first wins); background cards expire after 30 minutes; a new message closes open cards.
+* **Memory**: per Bot (preferences, rules, dated work log), a few personal facts shared by all Bots;
+  resetting a conversation keeps memory; import from another assistant goes to the primary Bot.
+* **Skills and routines**: save a process as a skill; routines run on a schedule (plain language, time
+  zone, ≥5 minutes apart) or on events (Slack, GitHub…, email, webhook with a bearer key); Test; pause;
+  20 run records; 50 routines per Bot; 300 runs/hour overall, 200 per routine.
+* **Organising**: pin, sections, hide (routines keep running), duplicate, share as a template (identity,
+  job, skills and routines, never chats, memory or logins), delete (irreversible).
+* Plus hosted pieces with no Hermes counterpart: Vault and secure forms, connected apps/marketplace,
+  1Password, a mail.grokbot.com address, pages, image/video, phone calls, voice chat, X/Slack presence,
+  team bots, teach-by-demonstration.
+
+## 2. How Hermes is used (and why it's unusual)
+
+Findings verified against a real Hermes Agent 0.19.0 gateway (pip install + scripted LLM):
+
+* **Bot = Hermes profile.** `profiles/<slug>/` with `SOUL.md` (the job), `profile.yaml` (description, also
+  used by Hermes's kanban router), `config.yaml` (model, approvals, `terminal.cwd`, MCP), memory, skills,
+  sessions. Profiles are discovered per request, so creating a folder creates a bot with no restart.
+* **One gateway, many profiles**: `gateway.multiplex_profiles: true`, routes `/p/<profile>/v1/…`.
+  The API server must be configured in the root `config.yaml` as `platforms.api_server` (key ≥ 16 chars):
+  `API_SERVER_*` env vars leak into every profile's scope, and a profile that "enables" a port-binding
+  platform (including by having `API_SERVER_KEY` in its `.env`) is skipped. Newer Hermes wants a key per
+  profile; Crew adds it only after a profile route answers 401.
+* **Runs API, not chat completions**: `/v1/runs` + `/v1/runs/{id}/events` give tool progress, approvals and
+  stop. 0.19 sends `data: {"event": …}` frames with keepalive comments, allows one subscriber per run, and
+  doesn't load a session's transcript from `session_id` alone, so Crew sends its own transcript as
+  `conversation_history` (authoritative in newer versions too), a stable `session_id` per conversation
+  (Hermes still records one session per bot chat), `X-Hermes-Session-Key` per bot, and per-turn team
+  context as `instructions` (layered on top of SOUL.md/memory/skills, not replacing them).
+* **Approvals**: `approval.request` (command, description, choices) answered with
+  `/v1/runs/{id}/approval {"choice": "once"|"deny"}`. Hermes's default approval timeout is 60 s; Crew sets
+  `approvals.timeout: 1800`. Auto-review maps to `approvals.mode: smart` (model-reviewed) or `off`.
+  Crew never sends `always` (that would allowlist a whole pattern profile-wide); "Always allow" saves a
+  narrow Crew rule instead.
+* **The team layer is an MCP server** (Crew's bridge). Hermes 0.19's gateway discovers MCP servers once,
+  at start-up, from the **root** config, registers them globally and enables them per profile by name; so
+  `mcp_servers.crew` goes in the root config and in each profile. Tools appear as `mcp__crew__<tool>`, and
+  Hermes wraps their results as untrusted data. Because all profiles share one MCP connection, the
+  `X-Crew-Bot` header can't identify the caller; the bridge matches each call to the bot whose run just
+  emitted `tool.started` for that tool (arguments break ties). If Hermes hasn't contacted the bridge 80 s
+  after Crew starts (a gateway left running gave up while Crew was closed), Crew restarts a managed
+  gateway once while idle. Without the bridge, bots hand off by writing `HANDOFF @bot: task`.
+* **Routines run in Crew**, not Hermes cron: in multiplex mode 0.19's cron ticker doesn't run jobs stored
+  in secondary profiles (verified: `/p/<profile>/api/jobs` creates them, they never fire).
+
+## 3. Architecture
+
+```
+src/
+  config.rs      paths (XDG / CREW_HOME), settings, provider presets, 0600 atomic writes
+  store.rs       SQLite: bots, chats (DMs + groups), members, messages, handoffs, routines, runs, rules, facts
+  avatar.rs      shape + colour characters (outline geometry, rasterizer)
+  hermes/        client (Runs API, approvals, stop, sessions, skills), SSE events, HERMES_HOME writer,
+                 launchers (docker/podman, detached local process)
+  engine.rs      per-bot queues (user first), turns, live state, approvals + rules, handoffs, ask_bot,
+                 group routing, routines, check-ins, nudges, expiry, backend lifecycle, bridge self-heal
+  bridge.rs      MCP server (Streamable HTTP, JSON responses) + routine webhooks
+  prompt.rs      instructions layer and history from each bot's point of view
+  router.rs      mentions, routing prompt, job matching, HANDOFF lines, PASS
+  rules.rs       Auto-review rules (keywords with stems, globs; Ask first is loose, Allow is strict), warnings
+  schedule.rs    plain-language and cron schedules in a time zone, DST-safe
+  templates.rs   suggested teammates, template JSON
+  provider.rs    direct OpenAI-compatible calls (test, models, routing)
+  gui/           sidebar, chat, details, dialogs + palette + onboarding, settings, theme, avatar painter
+  main.rs        CLI
+```
+
+## 4. Tests (v0.1.0)
+
+* **68 automated** (`cargo test`): 41 unit; 17 engine integration against a mock Hermes (profiles, SSE,
+  approvals, stop, 401-per-profile) with Crew's real bridge; 8 headless GUI (egui_kittest); and two gated
+  end-to-end tests that pass here: **real Hermes 0.19** as a local process (persona + instructions reach
+  the model, the provider key flows through, bridge tools are in the toolbox, a model-made handoff over the
+  real MCP client, approval allow and deny, Hermes sessions per bot) and the **container backend** (Crew
+  writes the volume, `docker run`s the image, drives the team, stops and removes it). The container test
+  ran against a locally built stand-in image because Docker Hub isn't reachable from this machine; CI runs
+  the smoke test against `nousresearch/hermes-agent:latest`.
+* **AppImage smoke test** (`packaging/smoke.sh`), 20/20 on the packaged artifact: version, glibc floor
+  (2.30), only glibc linked, desktop entry, doctor, headless fallback, CLI bots/routines, provider test, DM
+  through real Hermes, profile written, handoff over the real bridge, approval deny/allow, GUI start under
+  Xvfb and a typed GUI round trip, DM through containerized Hermes, container stop.
+* Clean `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
+* Bugs the tests caught: a re-entrant store lock deadlock (`if let` guards in Rust 2024), an approval card
+  race between "answered" and "run ended", bot replies quoting @everyone waking everyone, group triggers
+  duplicated in history, missing glyphs in egui's default fonts, MCP tool naming (`mcp__crew__…`), the root
+  config requirement for MCP in multiplex mode, and `crew send` exiting before handoff answers arrived.
+
+## 5. Risks and open questions
+
+* **R1 Hermes moves fast.** The API surface used is documented and probed (`/v1/capabilities`), and the
+  version-sensitive parts are adaptive (per-profile keys, approval identities, event shapes), but a future
+  gateway that loads per-profile MCP configs would make the header identity work directly (already
+  supported) and might change multiplex rules.
+* **R2 Caller identity** relies on `tool.started` arriving around the MCP call. Hermes 0.19 sends no
+  preview for MCP tools, so two bots calling the same team tool within the same instant are told apart by
+  order only.
+* **R3 Always-on** is only as on as the backend: the container uses `--restart unless-stopped` and the
+  local process is detached, so bots keep answering, but routines and check-ins run while Crew (or
+  `crew serve`) runs. Missed runs execute once on the next start.
+* **R4 Existing gateways**: Crew writes `mcp_servers.crew` into that gateway's root config and asks for a
+  restart; without a HERMES_HOME all bots share the default profile and its memory.
+* **R5 Official image specifics** (UID mapping, config migrations on boot) are handled per the docs but
+  were not exercised against the real image here.
+
+## 6. Cute bot profiles (next)
+
+Today's avatars are procedural shape + colour characters with a face (original art, any size). Paths to
+real character bots, in order of effort:
+1. **Hermes pets**: Hermes 0.19 ships `hermes pets` (petdex animated sprite pets that react to agent
+   activity, configured per profile under `display.pet.*`). Crew can read a profile's selected pet, fetch
+   its sprite sheet from the petdex gallery, and animate it in egui (idle / thinking / working / done states
+   driven by run events).
+2. **Generated avatars**: an image model via the user's provider (DeepInfra hosts several) from a short
+   description, as Grok Bot's Generate tab does; stored like uploads.
+3. **Expressions**: extend the procedural characters with states (blink, working spinner, needs-approval
+   alert) using the same run events.
+
+## 7. Milestones
+
+1. ✅ Core: config, store, Hermes client/events, HERMES_HOME writer, launchers.
+2. ✅ Engine: turns, approvals + rules, MCP bridge handoffs, groups, routines, check-ins.
+3. ✅ GUI + CLI.
+4. ✅ Tests incl. real Hermes and container; AppImage + smoke test.
+5. Next: cute bots (§6), Hermes kanban as an optional handoff transport, teach-a-task via Hermes skills,
+   voice (Hermes TTS/STT), connected apps through Hermes MCP catalog, aarch64 AppImage, publish.

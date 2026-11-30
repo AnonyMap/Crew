@@ -1,0 +1,5 @@
+#!/bin/sh
+# Crew AppImage entry point. One binary; GL, X11/Wayland and fonts come from the host, TLS uses
+# rustls with the system CA store, SQLite is bundled.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/crew" "$@"

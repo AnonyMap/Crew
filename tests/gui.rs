@@ -1,0 +1,293 @@
+//! Headless GUI tests: the real CrewApp driven through egui_kittest (AccessKit queries), with
+//! the engine on a mock Hermes gateway.
+#![allow(clippy::field_reassign_with_default)]
+#![cfg(feature = "gui")]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use crew::config::{BackendMode, Config, Paths};
+use crew::engine::{BackendState, Engine};
+use crew::gui::{CrewApp, Dialog, Tab, View};
+use crew::store::{MsgKind, NewBot};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+struct World {
+    _dir: tempfile::TempDir,
+    _rt: Arc<tokio::runtime::Runtime>,
+    mock: MockHandle,
+    engine: Engine,
+}
+
+fn world(onboarded: bool) -> (World, CrewApp) {
+    let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "gateway:\n  multiplex_profiles: true\n").unwrap();
+    let mock = rt.block_on(start_mock_hermes(Some(home.clone()), false));
+    let mut cfg = Config::default();
+    cfg.onboarded = onboarded;
+    cfg.backend = BackendMode::Existing;
+    cfg.existing.url = mock.url.clone();
+    cfg.existing.api_key = KEY.into();
+    cfg.existing.hermes_home = home.display().to_string();
+    cfg.bridge_port = free_port();
+    cfg.behaviour.model_routing = false;
+    cfg.behaviour.checkin_time = String::new();
+    cfg.behaviour.desktop_notifications = false;
+    let engine = Engine::new(Paths::under(dir.path().join("crew")), cfg, rt.handle().clone()).unwrap();
+    let e2 = engine.clone();
+    rt.block_on(async move { e2.start_async().await.unwrap() });
+    for _ in 0..200 {
+        if engine.backend_state() == BackendState::Ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let app = CrewApp::new(engine.clone(), rt.clone());
+    (World { _dir: dir, _rt: rt, mock, engine }, app)
+}
+
+fn harness(app: CrewApp) -> Harness<'static, CrewApp> {
+    Harness::builder().with_size(egui::vec2(1360.0, 900.0)).with_max_steps(80).build_ui_state(|ui, app: &mut CrewApp| app.ui_root(ui), app)
+}
+
+fn wait(h: &mut Harness<'static, CrewApp>, what: &str, cond: impl Fn(&CrewApp) -> bool) {
+    for _ in 0..500 {
+        h.step();
+        if cond(h.state()) {
+            h.run_steps(3);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[test]
+fn onboarding_creates_the_primary_bot_and_connects() {
+    let (w, app) = world(false);
+    let mut h = harness(app);
+    h.run_steps(4);
+    h.get_by_label("Welcome to Crew");
+    h.get_by_label("Connect to an existing Hermes").click();
+    h.run_steps(2);
+    h.state_mut().onboarding.existing_url = w.mock.url.clone();
+    h.state_mut().onboarding.existing_key = KEY.into();
+    h.get_by_label("Continue").click();
+    h.run_steps(2);
+    h.get_by_label("Which model?");
+    h.state_mut().onboarding.base_url = String::new(); // keep the gateway's own model
+    h.get_by_label("Continue").click();
+    h.run_steps(2);
+    h.get_by_label("Your team");
+    h.get_by_label("Scout · Research").click();
+    h.get_by_label("Start my team").click();
+    wait(&mut h, "chief opened", |a| matches!(a.view, View::Chat(_)) && a.bots.len() == 2);
+    let chief = w.engine.store().primary_bot().unwrap().unwrap();
+    assert_eq!(chief.name, "Chief");
+    assert!(w.engine.config().onboarded);
+    assert!(h.get_all_by_label_contains("Chief of Staff").count() >= 1);
+    assert!(h.get_all_by_label("Scout").count() >= 1);
+}
+
+#[test]
+fn chatting_streams_a_reply_into_the_window() {
+    let (w, app) = world(true);
+    let b = w
+        .engine
+        .create_bot(NewBot { name: "Ledger".into(), label: "Expenses".into(), description: "Receipts.".into(), ..Default::default() })
+        .unwrap();
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    h.run_steps(3);
+    assert!(h.get_all_by_label("Ledger").count() >= 2, "sidebar and header");
+    h.state_mut().drafts.insert(chat, "hello from the gui".into());
+    h.run_steps(2);
+    h.get_by_label("Send").click();
+    wait(&mut h, "reply rendered", |a| a.messages.iter().any(|m| m.text == "ledger: echo hello from the gui"));
+    assert!(h.get_all_by_label_contains("ledger: echo hello from the gui").count() >= 1);
+    h.get_by_label("hello from the gui");
+}
+
+#[test]
+fn approval_cards_answer_from_the_window() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Ops".into(), ..Default::default() }).unwrap();
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(2);
+    w.engine.send(chat, "APPROVE: rm -rf /tmp/build-cache").unwrap();
+    wait(&mut h, "card", |a| a.messages.iter().any(|m| m.kind == MsgKind::Approval));
+    h.get_by_label("Ops needs your approval");
+    h.get_by_label_contains("This can't be undone");
+    h.get_by_label("Always allow").click();
+    wait(&mut h, "approved", |a| a.messages.iter().any(|m| m.text == "command was approved"));
+    h.get_by_label("Allowed");
+    h.get_by_label("Saved to Custom Rules");
+    assert_eq!(w.engine.store().rules().unwrap().len(), 1);
+}
+
+#[test]
+fn new_bot_and_group_dialogs() {
+    let (w, app) = world(true);
+    w.engine.create_bot(NewBot { name: "Alpha".into(), ..Default::default() }).unwrap();
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_label("+ New").click();
+    h.run_steps(2);
+    h.get_by_label("New bot").click();
+    h.run_steps(2);
+    h.get_by_label("Create a bot");
+    if let Some(Dialog::NewBot(d)) = h.state_mut().dialog.as_mut() {
+        d.name = "Beacon".into();
+        d.label = "Ops".into();
+        d.description = "Health checks.".into();
+    }
+    h.run_steps(1);
+    h.get_by_label("Hexagon").click();
+    h.run_steps(1);
+    h.get_by_label("Create").click();
+    wait(&mut h, "bot created", |a| a.bots.iter().any(|b| b.name == "Beacon"));
+    let beacon = w.engine.store().find_bot("beacon").unwrap().unwrap();
+    assert_eq!(beacon.avatar.shape, crew::avatar::Shape::Hexagon);
+    assert!(w.mock.state.home.as_ref().unwrap().join("profiles/beacon/SOUL.md").exists());
+    // group chat
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::N);
+    h.run_steps(2);
+    h.get_by_label("New group chat");
+    h.get_by_label_contains("Alpha · ").click();
+    h.get_by_label_contains("Beacon · Ops").click();
+    h.run_steps(1);
+    h.get_by_label("Create group").click();
+    wait(&mut h, "group open", |a| a.groups.len() == 1 && matches!(a.view, View::Chat(_)));
+    h.get_by_label("Group chats");
+}
+
+#[test]
+fn details_pane_saves_the_job_and_adds_a_routine() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Scout".into(), description: "Old job.".into(), ..Default::default() }).unwrap();
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    assert_eq!(h.get_all_by_label("Details").count(), 2, "header toggle and the pane's tab");
+    h.state_mut().details.description = "Market research with sources.".into();
+    h.run_steps(1);
+    h.get_by_label("Save job").click();
+    h.run_steps(2);
+    let soul = std::fs::read_to_string(w.mock.state.home.as_ref().unwrap().join("profiles/scout/SOUL.md")).unwrap();
+    assert!(soul.contains("Market research with sources."));
+    h.get_by_label("Add routine").click();
+    h.run_steps(2);
+    {
+        let d = &mut h.state_mut().details;
+        d.r_name = "Weekly brief".into();
+        d.r_when = "mondays at 9am".into();
+        d.r_what = "Brief me on competitors".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Mon at 09:00");
+    h.get_by_label("Create routine").click();
+    h.run_steps(3);
+    assert_eq!(w.engine.store().routines(Some(b.id)).unwrap().len(), 1);
+    h.get_by_label("Weekly brief");
+    h.get_by_label("Test").click();
+    wait(&mut h, "routine ran", |a| a.messages.iter().any(|m| m.text.contains("Run your routine")));
+    h.get_by_label("Memory").click();
+    h.run_steps(2);
+    h.get_by_label("Scout's memory");
+    h.get_by_label("Shared with every bot");
+}
+
+#[test]
+fn settings_tabs_and_rules() {
+    let (w, app) = world(true);
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
+    h.run_steps(2);
+    assert_eq!(h.state().view, View::Settings(Tab::General));
+    for tab in ["Hermes", "Model provider", "Auto-review", "About", "General"] {
+        h.get_by_label(tab).click();
+        h.run_steps(2);
+    }
+    h.get_by_label("Auto-review").click();
+    h.run_steps(2);
+    h.get_by_label("Auto-review on");
+    h.state_mut().settings.new_rule = "git push to staging".into();
+    h.run_steps(1);
+    h.get_by_label("Add Rule").click();
+    h.run_steps(2);
+    assert_eq!(w.engine.store().rules().unwrap().len(), 1);
+    h.get_by_label("git push to staging");
+    h.get_by_label("Hermes").click();
+    h.run_steps(2);
+    h.get_by_label("Connected");
+    h.get_by_label("‹ Back").click();
+    h.run_steps(2);
+    assert_ne!(h.state().view, View::Settings(Tab::Hermes));
+}
+
+#[test]
+fn palette_finds_bots_and_group_messages_route() {
+    let (w, app) = world(true);
+    let a = w
+        .engine
+        .create_bot(NewBot {
+            name: "Ledger".into(),
+            label: "Expenses".into(),
+            description: "Receipts and reimbursements.".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let b = w
+        .engine
+        .create_bot(NewBot { name: "Patch".into(), label: "Engineering".into(), description: "Bug fixes.".into(), ..Default::default() })
+        .unwrap();
+    let g = w.engine.store().create_group("Team", &[a.id, b.id]).unwrap();
+    w.engine.bump();
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run_steps(2);
+    h.state_mut().palette.as_mut().unwrap().query = "patch".into();
+    h.run_steps(2);
+    h.get_by_label("Engineering");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().palette.is_none());
+    assert_eq!(h.state().current_bot().map(|x| x.id), Some(b.id));
+    // A group message with a mention reaches only that bot.
+    h.state_mut().open_chat(g.id);
+    h.state_mut().drafts.insert(g.id, "@ledger total this month".into());
+    h.run_steps(2);
+    h.get_by_label("Send").click();
+    wait(&mut h, "ledger answered in the group", |a| a.messages.iter().any(|m| m.text == "ledger: echo @ledger total this month"));
+    assert!(w.mock.runs_for("patch").is_empty());
+}
+
+#[test]
+fn sidebar_status_and_context_menu() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Patch".into(), ..Default::default() }).unwrap();
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    let mut h = harness(app);
+    h.run_steps(2);
+    w.engine.send(chat, "SLOW").unwrap();
+    wait(&mut h, "working status", |a| a.status.get(&b.id).is_some_and(|s| s.starts_with("Working")));
+    w.engine.stop_bot(b.id);
+    wait(&mut h, "stopped", |a| a.engine.live(b.id).is_none());
+    h.get_by_label("Patch").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Hide from sidebar").click();
+    wait(&mut h, "hidden", |a| a.bots.iter().any(|x| x.id == b.id && x.hidden));
+    h.get_by_label_contains("Hidden bots (1)");
+}
