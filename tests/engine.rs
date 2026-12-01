@@ -653,3 +653,177 @@ async fn chain_of_command_can_be_turned_off() {
     e.send(lchat.id, r#"BRIDGE: message_bot {"bot": "@scout", "message": "find me a cab"}"#).unwrap();
     eventually(10, "handoff answered", || e.store().handoffs(false).unwrap().iter().any(|h| h.status == HandoffStatus::Answered)).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hermes_features_per_bot() {
+    use crew::hermes::features::{Channel, ChannelKind, McpServer};
+    let s = setup().await;
+    let e = &s.engine;
+    let home = s.dir.path().join("hermes");
+    let a = e.create_bot(NewBot { primary: true, ..nb("Chief", "", "") }).unwrap();
+    let b = e.create_bot(nb("Ledger", "", "")).unwrap();
+    // Toolsets: live from Hermes, switched per bot in its profile.
+    let ts = e.toolsets(&b).await.unwrap();
+    assert_eq!(ts.iter().filter(|t| t.enabled).map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["web", "terminal"]);
+    e.set_toolsets(&b, Some(&["web".into()])).unwrap();
+    let ts = e.toolsets(&b).await.unwrap();
+    assert_eq!(ts.iter().filter(|t| t.enabled).count(), 1);
+    // Rewriting the profile (any bot edit) keeps the choice and the bridge.
+    e.update_bot(&e.store().bot(b.id).unwrap()).unwrap();
+    assert_eq!(e.toolsets(&b).await.unwrap().iter().filter(|t| t.enabled).count(), 1);
+    assert_eq!(e.toolsets(&a).await.unwrap().iter().filter(|t| t.enabled).count(), 2, "other bots keep defaults");
+    // Thinking level.
+    e.set_reasoning_effort(&b, "high").unwrap();
+    assert_eq!(e.reasoning_effort(&b), "high");
+    // Skills: write, list with Hermes's own, switch off, copy to a teammate.
+    let dir = e.write_skill(&b, "Expense report", "When asked for expenses", "1. Total\n2. Report").unwrap();
+    let hs = e.hermes_skills(&b).await;
+    let list = e.bot_skills(&b, &hs);
+    assert_eq!(list.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["bundled-research", "expense-report"]);
+    e.set_skill_enabled(&b, "bundled-research", false).unwrap();
+    assert!(!e.bot_skills(&b, &hs).iter().find(|x| x.name == "bundled-research").unwrap().enabled);
+    e.copy_skill(&dir, &a).unwrap();
+    assert!(e.bot_skills(&a, &[]).iter().any(|x| x.name == "expense-report"));
+    // Connections on Hermes 0.19: also declared in the root config, and a restart is due.
+    let gh = McpServer { name: "github".into(), url: "https://example.com/mcp".into(), ..Default::default() };
+    e.add_connection(&b, &gh).unwrap();
+    assert_eq!(e.connections(&b), vec![gh.clone()]);
+    assert!(e.connections(&a).is_empty());
+    let root = std::fs::read_to_string(home.join("config.yaml")).unwrap();
+    assert!(root.contains("github:") && root.contains("crew:"), "{root}");
+    assert!(e.pending_restart().unwrap().contains("github"));
+    // Same name, different server, on another bot: refused on 0.19 (one registry per name).
+    let other = McpServer { name: "github".into(), url: "https://other.example.com/mcp".into(), ..Default::default() };
+    assert!(e.add_connection(&a, &other).is_err());
+    e.remove_connection(&b, "github").unwrap();
+    assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().contains("github:"));
+    // Channels: per profile .env; one platform bot per teammate.
+    let tg = Channel { token: "123:abc".into(), allowed: "42".into(), ..Default::default() };
+    e.set_channel(&b, ChannelKind::Telegram, &tg).unwrap();
+    assert_eq!(e.channel(&b, ChannelKind::Telegram).token, "123:abc");
+    assert!(e.set_channel(&a, ChannelKind::Telegram, &tg).unwrap_err().to_string().contains("Ledger already uses"));
+    let env = std::fs::read_to_string(home.join("profiles/ledger/.env")).unwrap();
+    assert!(env.contains("TELEGRAM_ALLOWED_USERS=42"));
+    e.update_bot(&e.store().bot(b.id).unwrap()).unwrap();
+    assert!(
+        std::fs::read_to_string(home.join("profiles/ledger/.env")).unwrap().contains("TELEGRAM_BOT_TOKEN=123:abc"),
+        "profile rewrites keep channels"
+    );
+    // Hermes sessions, including ones from channels.
+    let sess = e.hermes_sessions(&b).await.unwrap();
+    assert_eq!(sess.len(), 2);
+    assert_eq!((sess[1].source.as_str(), sess[1].title.as_str()), ("telegram", "Taxi receipts"));
+    assert_eq!(sess[0].title, "hello there");
+    // Jobs the bot scheduled in Hermes itself.
+    let jobs = e.hermes_jobs(&b).await.unwrap();
+    assert_eq!((jobs[0].name.as_str(), jobs[0].schedule.as_str(), jobs[0].enabled), ("Morning inbox", "every day at 08:00", true));
+    e.hermes_job_action(&b, "j1", "pause").await.unwrap();
+    assert!(!e.hermes_jobs(&b).await.unwrap()[0].enabled);
+    e.hermes_job_action(&b, "j1", "run").await.unwrap();
+    e.hermes_job_action(&b, "j1", "delete").await.unwrap();
+    assert!(e.hermes_jobs(&b).await.unwrap().is_empty());
+    assert!(e.hermes_job_action(&b, "j1", "explode").await.is_err());
+    assert_eq!(*s.mock.state.job_actions.lock().unwrap(), vec!["pause j1", "run j1", "delete j1"]);
+    let lines = e.session_messages(&b, "tg-123").await.unwrap();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1], ("tool".to_string(), "called read_file".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn modern_hermes_connections_steering_reasoning_and_files() {
+    use crew::hermes::features::McpServer;
+    let s = setup().await;
+    s.mock.state.modern.store(true, std::sync::atomic::Ordering::Relaxed);
+    let e = &s.engine;
+    e.connect().await.unwrap();
+    assert!(e.hermes_is_modern() && e.can_steer());
+    let home = s.dir.path().join("hermes");
+    let b = e.create_bot(nb("Ledger", "", "")).unwrap();
+    // 0.21 discovers MCP per profile: nothing in the root config, no restart.
+    e.add_connection(&b, &McpServer { name: "notes".into(), command: "notes-mcp".into(), ..Default::default() }).unwrap();
+    assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().contains("notes:"));
+    assert!(e.pending_restart().is_none());
+    // Steering a running turn.
+    let chat = e.store().dm_chat(b.id).unwrap();
+    assert!(!e.steer(b.id, "nothing to steer").await.unwrap());
+    e.send(chat.id, "SLOW").unwrap();
+    eventually(10, "running", || e.live(b.id).is_some_and(|l| !l.run_id.is_empty())).await;
+    assert!(e.steer(b.id, "also include tips").await.unwrap());
+    assert_eq!(s.mock.state.steers.lock().unwrap()[0].1, "also include tips");
+    let m = e.store().messages(chat.id, 10).unwrap().into_iter().find(|m| m.text == "also include tips").unwrap();
+    assert_eq!(m.meta["steer"], true);
+    eventually(10, "slow done", || texts(e, chat.id).iter().any(|t| t == "slow done")).await;
+    // Reasoning is kept with the reply; sub-agents show as cards.
+    e.send(chat.id, "THINK: $40 total").unwrap();
+    eventually(10, "reply", || texts(e, chat.id).iter().any(|t| t == "$40 total")).await;
+    let msgs = e.store().messages(chat.id, 50).unwrap();
+    let reply = msgs.iter().find(|m| m.text == "$40 total").unwrap();
+    let thoughts = reply.meta["reasoning"].as_str().unwrap();
+    assert!(thoughts.contains("add the receipts"));
+    assert!(!thoughts.contains("$40 total"), "the answer's own preview isn't a thought: {thoughts}");
+    assert!(msgs.iter().any(|m| m.kind == MsgKind::Tool && m.text.starts_with("Delegated: check the receipts")));
+    // Files: copied into the shared workspace, path in the message.
+    let src = s.dir.path().join("receipt.png");
+    std::fs::write(&src, b"png").unwrap();
+    e.send_with_files(chat.id, "what's this?", &[src.clone(), src.clone()]).unwrap();
+    let up = s.dir.path().join("crew/workspace/uploads").join(chat.id.to_string());
+    assert!(up.join("receipt.png").is_file() && up.join("receipt-2.png").is_file());
+    eventually(10, "file reply", || texts(e, chat.id).iter().any(|t| t.starts_with("ledger: echo what") && t.contains("receipt-2.png")))
+        .await;
+    let run = s.mock.runs_for("ledger").pop().unwrap();
+    assert!(run["input"].as_str().unwrap().starts_with("what's this?\n\nAttached image: "), "{}", run["input"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicates_keep_their_place_and_the_chief_steps_down_only_by_succession() {
+    use crew::org::Role;
+    let s = setup().await;
+    let e = &s.engine;
+    let chief = e.create_bot(NewBot { primary: true, ..nb("Chief", "", "") }).unwrap();
+    let ops = e.create_bot(NewBot { role: Some(Role::Lead), ..nb("Ops", "", "") }).unwrap();
+    let ledger = e.create_bot(NewBot { reports_to: Some(ops.id), ..nb("Ledger", "", "") }).unwrap();
+    let dup = e.duplicate_bot(ledger.id).unwrap();
+    let dup = e.store().bot(dup.id).unwrap();
+    assert_eq!((dup.role, dup.reports_to), (Role::Specialist, Some(ops.id)));
+    let dupc = e.store().bot(e.duplicate_bot(chief.id).unwrap().id).unwrap();
+    assert_eq!((dupc.role, dupc.reports_to, dupc.primary), (Role::Lead, Some(chief.id), false));
+    // The Chief can't just demote itself: another bot must become Chief.
+    let mut c = e.store().bot(chief.id).unwrap();
+    c.role = Role::Lead;
+    assert!(e.update_bot(&c).unwrap_err().to_string().contains("make another bot Chief"));
+    let c = e.store().bot(chief.id).unwrap();
+    assert!(c.primary && c.role == Role::Chief);
+    // Deleting a manager moves its reports up.
+    e.delete_bot(ops.id).unwrap();
+    assert_eq!(e.store().bot(ledger.id).unwrap().reports_to, Some(chief.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_profile_keys_for_tools_and_at_connect() {
+    let s = setup_with(true, true, |_| {}).await;
+    let e = &s.engine;
+    let bot = e.create_bot(nb("Scout", "", "")).unwrap();
+    // The Tools tab's first call recovers from the 401 like a turn does.
+    assert_eq!(e.toolsets(&bot).await.unwrap().len(), 3);
+    let env = s.dir.path().join("hermes/profiles/scout/.env");
+    assert!(std::fs::read_to_string(&env).unwrap().contains("API_SERVER_KEY="));
+    // A fresh connection finds out up front.
+    let s2 = setup_with(true, true, |_| {}).await;
+    let b2 = s2.engine.create_bot(nb("Ledger", "", "")).unwrap();
+    s2.engine.connect().await.unwrap();
+    assert!(std::fs::read_to_string(s2.dir.path().join("hermes/profiles/ledger/.env")).unwrap().contains("API_SERVER_KEY="));
+    assert_eq!(s2.engine.toolsets(&b2).await.unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_check_in_happens_once_a_day_across_restarts() {
+    let s = setup_with(true, false, |c| c.behaviour.checkin_time = "00:00".into()).await;
+    let e = &s.engine;
+    e.create_bot(NewBot { primary: true, ..nb("Chief", "", "") }).unwrap();
+    assert!(e.maybe_check_in(false));
+    assert!(!e.maybe_check_in(false));
+    // Crew restarts: a new engine on the same data doesn't check in again today.
+    let again = crew::engine::Engine::new(e.inner.paths.clone(), e.config(), tokio::runtime::Handle::current()).unwrap();
+    assert!(!again.maybe_check_in(false));
+    assert!(again.maybe_check_in(true), "asking for one still works");
+}

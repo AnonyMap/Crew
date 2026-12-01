@@ -276,9 +276,12 @@ impl CrewApp {
     fn bot_row_at(&mut self, ui: &mut Ui, b: &Bot, indent: f32, fold: Option<bool>) -> Option<RowAction> {
         let p = theme::palette(self.dark());
         let state = self.pet_state(b.id);
-        let dm = self.engine.store().dm_chat(b.id).ok()?;
-        let selected = self.view == View::Chat(dm.id);
-        let unread = self.unread.get(&dm.id).copied().unwrap_or(false);
+        let dm_id = match self.dm_of.get(&b.id) {
+            Some(c) => *c,
+            None => self.engine.store().dm_chat(b.id).ok()?.id,
+        };
+        let selected = self.view == View::Chat(dm_id);
+        let unread = self.unread.get(&dm_id).copied().unwrap_or(false);
         let status = self.status.get(&b.id).cloned().unwrap_or_default();
         let working = status.starts_with("Working");
         let attention = status.contains("approval") || status == "Needs attention";
@@ -417,14 +420,7 @@ impl CrewApp {
         let unread = self.unread.get(&g.id).copied().unwrap_or(false);
         let members: Vec<Bot> = g.members.iter().filter_map(|m| self.bot(*m).cloned()).collect();
         let dir = self.paths.avatars();
-        let last = self
-            .engine
-            .store()
-            .last_message(g.id)
-            .ok()
-            .flatten()
-            .map(|m| crate::engine::one_line(&m.text))
-            .unwrap_or_else(|| format!("{} bots", members.len()));
+        let last = self.group_last.get(&g.id).cloned().unwrap_or_else(|| format!("{} bots", members.len()));
         let resp = self.row_frame(ui, selected, unread, 50.0, &g.title, |app, ui, rect| {
             // Overlapping mini avatars.
             for (i, m) in members.iter().take(3).enumerate() {

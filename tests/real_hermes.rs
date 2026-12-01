@@ -192,7 +192,100 @@ async fn crew_drives_a_real_hermes_team() {
     assert_eq!(e.store().handoffs(false).unwrap().len(), before + 1);
     wait_for(60, "settled", || idle(&e), &e).await;
 
-    // 6. Hermes kept a session per bot conversation.
+    // 6. Hermes features per bot: an explicit toolset list (team tools stay), a thinking level,
+    //    a skill, and one of the user's own MCP servers (here: a second door to Crew's bridge).
+    let tools_seen = |e: &Engine, llm: &LlmHandle, marker: &str| -> Vec<String> {
+        let _ = e;
+        let reqs = llm.state.requests.lock().unwrap().clone();
+        reqs.iter()
+            .rev()
+            .find(|r| r.to_string().contains(marker) && r["tools"].as_array().is_some_and(|t| !t.is_empty()))
+            .map(|r| r["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    let lb = e.store().bot(ledger.id).unwrap();
+    e.set_toolsets(&lb, Some(&["file".into(), "memory".into()])).unwrap();
+    e.set_reasoning_effort(&lb, "low").unwrap();
+    e.write_skill(&lb, "Receipt filing", "When filing receipts", "1. Save to receipts/").unwrap();
+    let live_ts = e.toolsets(&lb).await.unwrap();
+    assert_eq!(
+        live_ts.iter().filter(|t| t.enabled).map(|t| t.name.clone()).collect::<Vec<_>>(),
+        vec!["file".to_string(), "memory".to_string()]
+    );
+    e.send(lchat.id, "probe toolsets").unwrap();
+    wait_for(90, "probe reply", || texts(&e, lchat.id).iter().any(|t| t.contains("Echo: probe toolsets")), &e).await;
+    let tools = tools_seen(&e, &llm, "probe toolsets");
+    assert!(!tools.iter().any(|t| t == "terminal"), "terminal switched off: {tools:?}");
+    assert!(tools.iter().any(|t| t == "read_file"), "{tools:?}");
+    assert!(tools.iter().any(|t| t == "mcp__crew__escalate"), "team tools survive an explicit toolset list: {tools:?}");
+    let cfg = e.config();
+    let extra = crew::hermes::features::McpServer {
+        name: "extra".into(),
+        url: cfg.bridge_url_for_hermes(),
+        headers: vec![("Authorization".into(), format!("Bearer {}", cfg.bridge_token)), ("X-Crew-Bot".into(), "ledger".into())],
+        ..Default::default()
+    };
+    e.add_connection(&lb, &extra).unwrap();
+    if !e.hermes_is_modern() {
+        assert!(e.pending_restart().is_some());
+        e.restart_gateway().await.unwrap();
+        assert!(e.pending_restart().is_none());
+    }
+    let mut connected = false;
+    for i in 0..14 {
+        let marker = format!("probe extra {i}");
+        e.send(lchat.id, &marker).unwrap();
+        wait_for(90, "probe reply", || texts(&e, lchat.id).iter().any(|t| t.contains(&format!("Echo: {marker}"))), &e).await;
+        if tools_seen(&e, &llm, &marker).iter().any(|t| t == "mcp__extra__list_bots") {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    assert!(connected, "the bot's own MCP server connected");
+    let chief_tools = {
+        e.send(cchat.id, "probe chief").unwrap();
+        wait_for(90, "chief probe", || texts(&e, cchat.id).iter().any(|t| t.contains("Echo: probe chief")), &e).await;
+        tools_seen(&e, &llm, "probe chief")
+    };
+    assert!(!chief_tools.iter().any(|t| t.starts_with("mcp__extra__")), "only Ledger has it: {chief_tools:?}");
+    assert!(chief_tools.iter().any(|t| t == "terminal"), "Chief keeps the default toolsets");
+
+    // 7. Steering (Hermes 0.21): guidance added while a tool runs reaches the model's next call.
+    if e.can_steer() {
+        e.set_toolsets(&lb, None).unwrap();
+        e.send(lchat.id, r#"TOOL terminal {"command": "sleep 6"}"#).unwrap();
+        wait_for(60, "tool running", || e.live(ledger.id).is_some_and(|l| l.tool.is_some()), &e).await;
+        assert!(e.steer(ledger.id, "STEERED: use the staging folder").await.unwrap());
+        wait_for(90, "settled", || idle(&e), &e).await;
+        let reqs = llm.state.requests.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| r.to_string().contains("STEERED: use the staging folder")), "the model saw the steer");
+    }
+
+    // 8. A messaging channel doesn't upset the gateway (no network here, so it can't connect).
+    e.set_channel(
+        &lb,
+        crew::hermes::features::ChannelKind::Telegram,
+        &crew::hermes::features::Channel { token: "123456:FAKE".into(), allowed: "42".into(), ..Default::default() },
+    )
+    .unwrap();
+    if !e.hermes_is_modern() {
+        e.restart_gateway().await.unwrap();
+    } else {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    e.send(lchat.id, "still there?").unwrap();
+    wait_for(90, "reply after channel", || texts(&e, lchat.id).iter().any(|t| t.contains("Echo: still there?")), &e).await;
+    e.set_channel(&lb, crew::hermes::features::ChannelKind::Telegram, &Default::default()).unwrap();
+
+    // 9. Hermes's records through Crew: sessions (with transcripts) and the bot's own cron jobs.
+    let sess = e.hermes_sessions(&lb).await.unwrap();
+    assert!(sess.iter().any(|x| x.source == "api_server" && x.messages > 0), "{sess:?}");
+    let lines = e.session_messages(&lb, &sess[0].id).await.unwrap();
+    assert!(lines.iter().any(|(r, _)| r == "user"), "{lines:?}");
+    e.hermes_jobs(&lb).await.unwrap();
+
+    // 10. Hermes kept a session per bot conversation.
     let sessions = e.client().sessions("ledger", 20).await.unwrap();
     assert!(sessions.iter().any(|s| s["id"].as_str().is_some_and(|id: &str| id.starts_with("crew-ledger-c"))), "{sessions:?}");
     let _: Vec<Value> = sessions;

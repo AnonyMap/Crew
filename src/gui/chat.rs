@@ -230,6 +230,16 @@ impl CrewApp {
                 if !continued {
                     self.author_line(ui, m);
                 }
+                if let Some(r) = m.meta.get("reasoning").and_then(Value::as_str).filter(|r| !r.trim().is_empty()) {
+                    ui.indent(("thoughts", m.id), |ui| {
+                        egui::CollapsingHeader::new(RichText::new("Thoughts").small().color(p.muted)).id_salt(("thoughts", m.id)).show(
+                            ui,
+                            |ui| {
+                                ui.add(egui::Label::new(RichText::new(r).small().color(p.muted)).wrap());
+                            },
+                        );
+                    });
+                }
                 let attention = m.meta.get("attention").and_then(Value::as_bool).unwrap_or(false);
                 let frame = if attention {
                     egui::Frame::new().stroke(egui::Stroke::new(1.0, p.warn)).corner_radius(10).inner_margin(egui::Margin::same(8))
@@ -424,6 +434,17 @@ impl CrewApp {
             ui.add(egui::Spinner::new().size(12.0));
             ui.label(RichText::new(what).small().color(p.muted));
         });
+        if !l.reasoning.trim().is_empty() {
+            ui.indent("live_thoughts", |ui| {
+                egui::CollapsingHeader::new(RichText::new("Thinking").small().color(p.muted))
+                    .id_salt(("live_thoughts", b.id))
+                    .default_open(l.text.is_empty())
+                    .show(ui, |ui| {
+                        let tail: String = l.reasoning.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+                        ui.add(egui::Label::new(RichText::new(tail).small().color(p.muted)).wrap());
+                    });
+            });
+        }
         if !l.text.is_empty() {
             ui.indent("live_body", |ui| {
                 CommonMarkViewer::new().show(ui, &mut self.md, &l.text);
@@ -437,6 +458,12 @@ impl CrewApp {
         let col = w.min(COLUMN);
         let mut draft = self.drafts.remove(&chat_id).unwrap_or_default();
         let mut send = false;
+        let mut steer = false;
+        let mut files = self.attachments.remove(&chat_id).unwrap_or_default();
+        // A DM bot that's working can take the message into its current task (Hermes 0.21).
+        let steerable = *kind == ChatKind::Dm
+            && members.first().is_some_and(|b| self.engine.live(b.id).is_some_and(|l| l.chat == chat_id))
+            && self.engine.can_steer();
         ui.horizontal(|ui| {
             ui.add_space(((w - col) / 2.0).max(0.0));
             ui.vertical(|ui| {
@@ -464,6 +491,39 @@ impl CrewApp {
                         });
                     }
                 }
+                // Attached files (drop files on the window, or Attach).
+                if !files.is_empty() || self.attach_input.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut remove = None;
+                        for (i, f) in files.iter().enumerate() {
+                            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            if ui.small_button(format!("{name}  ✖")).on_hover_text(format!("{} (click to remove)", f.display())).clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        }
+                        if let Some(i) = remove {
+                            files.remove(i);
+                        }
+                    });
+                    if let Some(path) = self.attach_input.as_mut() {
+                        let mut add = false;
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(path).hint_text("/path/to/file").desired_width(col - 140.0));
+                            super::a11y_label(&r, "File to attach");
+                            add = ui.button("Add").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                        });
+                        if add {
+                            let p = crate::config::expand_path(path.trim());
+                            if p.is_file() {
+                                files.push(p);
+                                self.attach_input = None;
+                            } else if !path.trim().is_empty() {
+                                self.toasts.push((format!("No file at {}", p.display()), std::time::Instant::now()));
+                            }
+                        }
+                    }
+                }
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0, p.border))
@@ -475,10 +535,10 @@ impl CrewApp {
                                 (ChatKind::Dm, Some(b)) => format!("Message {}", b.name),
                                 _ => "Message the group (@ to mention)".to_string(),
                             };
-                            let btn_w = 70.0;
+                            let btn_w = if steerable { 210.0 } else { 140.0 };
                             let edit = egui::TextEdit::multiline(&mut draft)
                                 .id(egui::Id::unique(("composer", chat_id)))
-                                .hint_text(format!("{hint}  ·  Enter to send, Shift+Enter for a new line"))
+                                .hint_text(format!("{hint}  ·  Enter to send"))
                                 .desired_rows(2)
                                 .desired_width(ui.available_width() - btn_w - 8.0)
                                 .frame(egui::Frame::new())
@@ -486,8 +546,26 @@ impl CrewApp {
                             let r = ui.add(edit);
                             super::a11y_label(&r, "Message");
                             let enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-                            let can = !draft.trim().is_empty();
-                            if ui.add_enabled(can, egui::Button::new(RichText::new("Send").strong()).min_size(vec2(btn_w, 32.0))).clicked()
+                            let can = !draft.trim().is_empty() || !files.is_empty();
+                            if steerable
+                                && ui
+                                    .add_enabled(
+                                        !draft.trim().is_empty() && files.is_empty(),
+                                        egui::Button::new("Steer").min_size(vec2(64.0, 32.0)),
+                                    )
+                                    .on_hover_text("Add this to what it's doing right now, instead of queueing it")
+                                    .clicked()
+                            {
+                                steer = true;
+                            }
+                            if ui
+                                .add(egui::Button::new("Attach").min_size(vec2(60.0, 32.0)))
+                                .on_hover_text("Attach a file (or drop files on the window)")
+                                .clicked()
+                            {
+                                self.attach_input = Some(self.attach_input.take().unwrap_or_default());
+                            }
+                            if ui.add_enabled(can, egui::Button::new(RichText::new("Send").strong()).min_size(vec2(70.0, 32.0))).clicked()
                                 || (enter && can)
                             {
                                 send = true;
@@ -497,12 +575,27 @@ impl CrewApp {
                     });
             });
         });
-        if send {
+        if steer && let Some(b) = members.first() {
             let text = std::mem::take(&mut draft);
-            if let Err(e) = self.engine.send(chat_id, text.trim()) {
+            let (e, tx, bot) = (self.engine.clone(), self.tx.clone(), b.id);
+            self.spawn(async move {
+                // Not taken (the run just ended, or steering failed): send it normally.
+                let taken = e.steer(bot, text.trim()).await.unwrap_or(false);
+                if !taken && let Err(err) = e.send(chat_id, text.trim()) {
+                    let _ = tx.send(super::UiMsg::Toast(format!("{err:#}")));
+                }
+            });
+        } else if send {
+            let text = std::mem::take(&mut draft);
+            let sent = std::mem::take(&mut files);
+            if let Err(e) = self.engine.send_with_files(chat_id, text.trim(), &sent) {
                 self.toast(format!("{e:#}"));
                 draft = text;
+                files = sent;
             }
+        }
+        if !files.is_empty() {
+            self.attachments.insert(chat_id, files);
         }
         if !draft.is_empty() {
             self.drafts.insert(chat_id, draft);

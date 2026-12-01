@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod events;
+pub mod features;
 pub mod home;
 pub mod launcher;
 

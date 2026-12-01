@@ -102,7 +102,7 @@ pub fn yaml_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn read_yaml(path: &Path) -> Value {
+pub(crate) fn read_yaml(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_yaml::from_str(&s).ok())
@@ -110,7 +110,7 @@ fn read_yaml(path: &Path) -> Value {
         .unwrap_or(Value::Mapping(Mapping::new()))
 }
 
-fn write_yaml(path: &Path, v: &Value, header: &str) -> Result<()> {
+pub(crate) fn write_yaml(path: &Path, v: &Value, header: &str) -> Result<()> {
     let body = serde_yaml::to_string(v)?;
     write_private(path, format!("{header}{body}").as_bytes())
 }

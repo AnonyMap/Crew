@@ -349,6 +349,10 @@ CREATE TABLE IF NOT EXISTS rules (
   text TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY,
   text TEXT NOT NULL UNIQUE,
@@ -629,6 +633,19 @@ impl Store {
     }
 
     /// Deletes the bot with its conversations, routines and handoffs.
+    /// Small bits of app state that must survive a restart (e.g. the last check-in day).
+    pub fn get_state(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_bot(&self, id: BotId) -> Result<()> {
         // Its reports move up to its manager. Group chats lose the member; a group left with
         // fewer than two bots stays readable.

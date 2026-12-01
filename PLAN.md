@@ -191,6 +191,30 @@ anyone below it; deleting a manager moves its reports up.
 **Still to do:** generated avatars (an image model through the user's provider), petdex gallery browsing
 (Hermes 0.21 has `install_pet`), per-role default skills, an "all hands" group chat derived from the org.
 
+## 6b. Hermes features in Crew (v0.3.0)
+
+Verified against real Hermes 0.19 and 0.21.5:
+
+| Hermes feature | Where in Crew | How |
+|---|---|---|
+| Toolsets | Tools tab | `/v1/toolsets` per profile (live state); writes `platform_toolsets.api_server`. An explicit list still includes every enabled MCP server, so the team tools stay (tested: terminal gone, read_file and `mcp__crew__*` present) |
+| Reasoning effort | Tools tab | `agent.reasoning_effort` |
+| Skills | Tools tab | profile `skills/<slug>/SKILL.md` + `skills.disabled`; `/v1/skills` adds bundled/hub ones |
+| MCP servers | Tools tab › Connections | profile `mcp_servers.<name>`; 0.19 also needs it in the root config and a restart (Crew refuses same-name/different-server clashes); 0.21 connects it within a minute (tested both) |
+| Messaging platforms | Tools tab › Channels | profile `.env` (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_ALLOWED_USERS`, Discord, Slack + app token). Pairing is Hermes's default, so no "open policy" (which would abort a multiplexed gateway). One token per bot. Gateway stays healthy with an unreachable token (tested) |
+| Sessions | Library | `/api/sessions`, `/api/sessions/{id}/messages`, with source (Crew, Telegram…) and estimated cost |
+| Cron | Details › Scheduled in Hermes | `/api/jobs` + pause/resume/run/delete |
+| Reasoning, sub-agents | Chat | `reasoning.available`/`.delta` kept as "Thoughts" (0.21's preview of the visible answer is filtered out), `subagent.*` as cards |
+| Steering | Chat › Steer | `/v1/runs/{id}/steer` (0.21; tested in the GUI: the model got the out-of-band message) |
+| Files | Chat › Attach / drop | copied into the shared workspace; inlined for small text files when Hermes is remote |
+
+Bugs found in this round: the daily check-in fired on every launch (now remembered in the database); a
+duplicated bot landed under the Chief instead of its own manager; the Chief could be demoted without a
+successor; profile routes on 0.21 401'd for anything but a turn (now probed at connect and retried); the
+Library walked the workspace and ran a regex 30×/s and the sidebar queried SQLite per row per frame
+(cached); animation kept 30 fps while unfocused (now 25 fps focused, 4 fps otherwise); the check-in's team
+state quoted the Chief's own previous check-in; composer buttons shifted under the pointer when a run ended.
+
 ## 7. Milestones
 
 1. ✅ Core: config, store, Hermes client/events, HERMES_HOME writer, launchers.
@@ -199,5 +223,7 @@ anyone below it; deleting a manager moves its reports up.
 4. ✅ Tests incl. real Hermes and container; AppImage + smoke test.
 5. ✅ v0.2.0: animated characters + Hermes pets both ways, hierarchy with chain of command and
    escalation, org chart, Hermes 0.21 compatibility, Podman `--userns=keep-id`.
-6. Next: generated avatars, petdex gallery, Hermes kanban as an optional handoff transport, teach-a-task via Hermes skills,
+6. ✅ v0.3.0: Hermes features per bot (toolsets, thinking, skills, connections, channels, sessions, cron,
+   reasoning, steering, files) and a bug sweep.
+7. Next: generated avatars, petdex gallery, Hermes kanban as an optional handoff transport, teach-a-task via Hermes skills,
    voice (Hermes TTS/STT), connected apps through Hermes MCP catalog, aarch64 AppImage, publish.

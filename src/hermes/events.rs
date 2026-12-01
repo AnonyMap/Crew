@@ -83,7 +83,11 @@ pub enum RunEvent {
         text: String,
         already_streamed: bool,
     },
-    Reasoning(String),
+    /// Reasoning text: a whole block (`reasoning.available`) or a streamed piece (`reasoning.delta`).
+    Reasoning {
+        text: String,
+        block: bool,
+    },
     ToolStarted {
         tool: String,
         preview: String,
@@ -144,7 +148,10 @@ pub fn parse_event(name: &str, v: &Value) -> RunEvent {
         "message.interim" | "assistant.commentary" => {
             RunEvent::Interim { text: s(v, "text"), already_streamed: v.get("already_streamed").and_then(Value::as_bool).unwrap_or(false) }
         }
-        "reasoning.available" | "reasoning.delta" => RunEvent::Reasoning(s(v, "text")),
+        "reasoning.available" => RunEvent::Reasoning { text: s(v, "text"), block: true },
+        "reasoning.delta" => {
+            RunEvent::Reasoning { text: if v.get("delta").is_some() { s(v, "delta") } else { s(v, "text") }, block: false }
+        }
         "tool.started" => RunEvent::ToolStarted { tool: s(v, "tool"), preview: s(v, "preview") },
         "tool.completed" | "tool.failed" => RunEvent::ToolCompleted {
             tool: s(v, "tool"),

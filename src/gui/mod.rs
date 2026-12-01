@@ -9,6 +9,7 @@ mod org;
 mod settings;
 mod sidebar;
 pub mod theme;
+mod tools;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ pub enum DetailsTab {
     #[default]
     Details,
     Library,
+    Tools,
     Memory,
     Handoffs,
 }
@@ -52,7 +54,14 @@ pub enum UiMsg {
     ProviderTest(Result<String, String>),
     Logs(String),
     Connected(Result<(), String>),
+    Tools(BotId, Result<Vec<crate::hermes::features::Toolset>, String>, Vec<(String, String)>),
+    Sessions(BotId, Result<Vec<crate::engine::HermesSession>, String>),
+    Jobs(BotId, Result<Vec<crate::engine::HermesJob>, String>),
+    Transcript(String, Result<Vec<(String, String)>, String>),
 }
+
+/// (bot, when, recent files, links) for the Library tab.
+pub type LibraryCache = (BotId, Instant, Vec<(std::time::SystemTime, std::path::PathBuf)>, Vec<String>);
 
 pub struct CrewApp {
     pub engine: Engine,
@@ -69,6 +78,15 @@ pub struct CrewApp {
     pub settings: settings::SettingsDraft,
     pub onboarding: dialogs::Onboarding,
     pub images: avatar::AvatarImages,
+    pub tools: tools::ToolsState,
+    /// Files waiting to be sent, per chat.
+    pub attachments: HashMap<ChatId, Vec<std::path::PathBuf>>,
+    /// The Attach box's path, while open.
+    pub attach_input: Option<String>,
+    /// Hermes's sessions for the bot in the Library tab.
+    pub sessions: Option<(BotId, Result<Vec<crate::engine::HermesSession>, String>)>,
+    /// Hermes cron jobs for the bot in the Details tab.
+    pub jobs: Option<(BotId, Result<Vec<crate::engine::HermesJob>, String>)>,
     pub md: CommonMarkCache,
     pub tx: Sender<UiMsg>,
     rx: Receiver<UiMsg>,
@@ -80,6 +98,11 @@ pub struct CrewApp {
     pub status: HashMap<BotId, String>,
     pub messages: Vec<Message>,
     pub unread: HashMap<ChatId, bool>,
+    /// Each bot's DM chat, and each group's last line (refreshed with the rest).
+    pub dm_of: HashMap<BotId, ChatId>,
+    pub group_last: HashMap<ChatId, String>,
+    /// The Library tab's file and link lists (walking the workspace every frame is too slow).
+    pub library_cache: Option<LibraryCache>,
     pub backend: BackendState,
     theme_applied: Option<(bool, u32)>,
     repaint_hooked: bool,
@@ -118,6 +141,11 @@ impl CrewApp {
             details_tab: DetailsTab::Details,
             details: details::DetailsDraft::default(),
             images: avatar::AvatarImages::default(),
+            tools: Default::default(),
+            attachments: HashMap::new(),
+            attach_input: None,
+            sessions: None,
+            jobs: None,
             md: CommonMarkCache::default(),
             tx,
             rx,
@@ -128,6 +156,9 @@ impl CrewApp {
             status: HashMap::new(),
             messages: vec![],
             unread: HashMap::new(),
+            dm_of: HashMap::new(),
+            group_last: HashMap::new(),
+            library_cache: None,
             backend: BackendState::Starting(String::new()),
             theme_applied: None,
             repaint_hooked: false,
@@ -178,10 +209,15 @@ impl CrewApp {
             for b in &bots {
                 if let Ok(c) = s.dm_chat(b.id) {
                     self.unread.insert(c.id, c.unread);
+                    self.dm_of.insert(b.id, c.id);
                 }
             }
+            self.group_last.clear();
             for g in &groups {
                 self.unread.insert(g.id, g.unread);
+                if let Ok(Some(m)) = s.last_message(g.id) {
+                    self.group_last.insert(g.id, crate::engine::one_line(&m.text));
+                }
             }
         }
         self.bots = bots;
@@ -268,6 +304,16 @@ impl CrewApp {
                     self.onboarding.test = Some(r);
                 }
                 UiMsg::Logs(l) => self.settings.logs = Some(l),
+                UiMsg::Tools(b, r, skills) => self.on_tools_loaded(b, r, skills),
+                UiMsg::Sessions(b, r) => self.sessions = Some((b, r)),
+                UiMsg::Jobs(b, r) => self.jobs = Some((b, r)),
+                UiMsg::Transcript(t, r) => {
+                    if let Some(Dialog::Transcript(title, lines)) = self.dialog.as_mut()
+                        && *title == t
+                    {
+                        *lines = Some(r);
+                    }
+                }
                 UiMsg::Connected(r) => {
                     if let Err(e) = r {
                         self.toast(format!("Hermes: {e}"));
@@ -346,6 +392,16 @@ impl CrewApp {
             self.images.pets_dir = self.paths.pets();
         }
         self.shortcuts(ui);
+        // Files dropped on the window attach to the open chat.
+        let dropped: Vec<std::path::PathBuf> =
+            ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect());
+        if !dropped.is_empty() {
+            if let View::Chat(c) = self.view {
+                self.attachments.entry(c).or_default().extend(dropped);
+            } else {
+                self.toast("Open a chat, then drop files on it to attach them.");
+            }
+        }
         // Keep the "viewing" chat in sync (unread markers).
         let viewing = if let View::Chat(c) = self.view { Some(c) } else { None };
         if viewing != self.focused_chat {
@@ -354,7 +410,8 @@ impl CrewApp {
         }
         // Animated characters run at ~30 fps; live text and timers need frames while bots work.
         if cfg.ui.animate && self.view != View::Onboarding {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            // Full speed while you're looking; a slow idle loop otherwise (saves CPU).
+            ui.ctx().request_repaint_after(Duration::from_millis(if focused { 40 } else { 250 }));
         } else if self.bots.iter().any(|b| self.engine.live(b.id).is_some()) || self.pet_states.values().any(|s| s.busy()) {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         } else {

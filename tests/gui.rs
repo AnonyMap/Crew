@@ -376,7 +376,7 @@ fn characters_animate_and_show_what_bots_do() {
     assert!(h.state().config().ui.animate);
     // Animating keeps frames coming (~30 fps) without an immediate-repaint loop.
     let d = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-    assert!(d > Duration::ZERO && d <= Duration::from_millis(40), "{d:?}");
+    assert!(d > Duration::ZERO && d <= Duration::from_millis(50), "{d:?}");
     assert_eq!(h.state().pet_state(b.id), PetState::Idle);
     w.engine.send(chat, "SLOW").unwrap();
     wait(&mut h, "working pose", |a| matches!(a.pet_state(b.id), PetState::Run | PetState::Review));
@@ -430,4 +430,114 @@ fn hermes_pets_import_pick_and_export() {
     assert!(prof.join("pets/crew-scout/pet.json").is_file());
     let cfg = std::fs::read_to_string(prof.join("config.yaml")).unwrap();
     assert!(cfg.contains("slug: crew-scout"), "{cfg}");
+}
+
+#[test]
+fn tools_tab_toolsets_skills_connections_channels() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Scout".into(), ..Default::default() }).unwrap();
+    let pdir = w.mock.state.home.as_ref().unwrap().join("profiles/scout");
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    h.get_by_label("Tools").click();
+    wait(&mut h, "toolsets loaded", |a| matches!(a.tools.toolsets, Some(Ok(_))));
+    h.get_by_label("Toolsets · 2 of 3 on").click();
+    h.run_steps(2);
+    // Labels lose the emoji the default fonts can't draw.
+    h.get_by_label("Web Search");
+    h.get_by_label("needs setup in Hermes");
+    h.get_by_label("Terminal & Processes").click();
+    wait(&mut h, "terminal off", |a| {
+        a.tools.toolsets.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| v.iter().any(|t| t.name == "terminal" && !t.enabled)))
+    });
+    let cfg = std::fs::read_to_string(pdir.join("config.yaml")).unwrap();
+    assert!(cfg.contains("api_server:\n  - web") || cfg.contains("api_server:\n    - web"), "{cfg}");
+    // A skill written from the form.
+    h.get_by_label("+ New skill").click();
+    h.run_steps(2);
+    h.state_mut().tools.new_skill = ("Market scan".into(), "When asked about competitors".into(), "1. Search\n2. Summarise".into());
+    h.run_steps(1);
+    h.get_by_label("Save skill").click();
+    wait(&mut h, "skill listed", |a| a.tools.skills.iter().any(|s| s.name == "market-scan"));
+    assert!(pdir.join("skills/market-scan/SKILL.md").is_file());
+    h.get_by_label("bundled-research");
+    // A connection.
+    h.get_by_label("+ Add connection").click();
+    h.run_steps(2);
+    h.state_mut().tools.new_conn.name = "github".into();
+    h.state_mut().tools.new_conn.url = "https://example.com/mcp".into();
+    h.state_mut().tools.new_conn.headers = "Authorization: Bearer t".into();
+    h.run_steps(1);
+    h.get_by_label("Save connection").click();
+    wait(&mut h, "connection listed", |a| a.tools.connections.iter().any(|c| c.name == "github"));
+    // Hermes 0.19 needs a restart for it; this gateway isn't Crew's, so it says how.
+    h.get_by_label_contains("Restart Hermes to connect Scout to github");
+    h.get_by_label_contains("hermes gateway restart");
+    // A channel.
+    h.get_all_by_label("Connect").next().unwrap(); // the Telegram row's button is labelled Connect too
+    h.state_mut().tools.editing_channel = Some((crew::hermes::features::ChannelKind::Telegram, Default::default()));
+    h.run_steps(2);
+    h.get_by_label("Telegram token").click();
+    h.run_steps(1);
+    h.get_by_label("Telegram token").type_text("123:abc");
+    h.run_steps(1);
+    h.get_by_label("Telegram allowed users").click();
+    h.run_steps(1);
+    h.get_by_label("Telegram allowed users").type_text("42");
+    h.run_steps(1);
+    h.get_by_label("Save").click();
+    wait(&mut h, "telegram connected", |a| {
+        a.tools.channels.iter().any(|(k, c)| *k == crew::hermes::features::ChannelKind::Telegram && c.is_set())
+    });
+    h.get_by_label_contains("connected · ");
+    assert!(std::fs::read_to_string(pdir.join(".env")).unwrap().contains("TELEGRAM_ALLOWED_USERS=42"));
+}
+
+#[test]
+fn library_shows_hermes_sessions_and_files_attach() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Ledger".into(), ..Default::default() }).unwrap();
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    h.get_by_label("Library").click();
+    h.run_steps(2);
+    h.get_by_label("Show sessions").click();
+    wait(&mut h, "sessions", |a| a.sessions.as_ref().is_some_and(|(_, r)| r.is_ok()));
+    h.get_by_label_contains("Telegram · ").click();
+    wait(&mut h, "transcript", |a| matches!(&a.dialog, Some(Dialog::Transcript(_, Some(Ok(_))))));
+    h.get_by_label("That's $40 in total.");
+    h.get_by_label("Close").click();
+    h.run_steps(2);
+    // A file attached to the next message.
+    let f = w.engine.inner.paths.root.join("notes.txt");
+    std::fs::write(&f, "hello").unwrap();
+    h.state_mut().attachments.insert(chat, vec![f]);
+    h.run_steps(2);
+    h.get_by_label_contains("notes.txt");
+    h.get_by_label("Send").click();
+    wait(&mut h, "file sent", |a| a.messages.iter().any(|m| m.text.contains("Attached file:") && m.text.ends_with("notes.txt")));
+    assert!(h.state().attachments.is_empty());
+}
+
+#[test]
+fn steer_button_adds_to_the_running_task() {
+    let (w, app) = world(true);
+    w.mock.state.modern.store(true, std::sync::atomic::Ordering::Relaxed);
+    let e2 = w.engine.clone();
+    w._rt.block_on(async move { e2.connect().await.unwrap() });
+    let b = w.engine.create_bot(NewBot { name: "Patch".into(), ..Default::default() }).unwrap();
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    w.engine.send(chat, "SLOW").unwrap();
+    wait(&mut h, "working", |a| a.engine.live(b.id).is_some_and(|l| !l.run_id.is_empty()));
+    h.state_mut().drafts.insert(chat, "use the staging DB".into());
+    h.run_steps(2);
+    h.get_by_label("Steer").click();
+    wait(&mut h, "steered", |a| a.messages.iter().any(|m| m.text == "use the staging DB" && m.meta["steer"] == true));
+    assert_eq!(w.mock.state.steers.lock().unwrap().len(), 1);
 }

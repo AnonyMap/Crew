@@ -19,11 +19,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{BackendMode, Config, Paths};
+use crate::hermes::features;
 use crate::hermes::home::{GatewaySpec, HomeWriter, ProfileSpec};
 use crate::hermes::launcher::{CONTAINER_WORKSPACE, ContainerLauncher, LocalLauncher, wait_healthy};
 use crate::hermes::{HermesClient, HermesError, RunEvent, RunRequest};
@@ -102,6 +103,10 @@ pub struct Live {
     pub kind_label: String,
     /// The handoff this run is working on and who asked (for "stop also stops what it started").
     pub handoff_from: Option<BotId>,
+    /// The model's visible reasoning, when the provider shares it.
+    pub reasoning: String,
+    /// Sub-agents Hermes delegated to during this run (delegate_task).
+    pub subagents: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +159,10 @@ pub struct Inner {
     on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The last turn's outcome per bot, for the characters' "done / celebrating / failed" beats.
     moods: Mutex<HashMap<BotId, (Mood, Instant)>>,
+    /// What the connected Hermes says it can do (`/v1/capabilities`).
+    caps: Mutex<Value>,
+    /// Why the gateway needs a restart to pick up a change (Hermes 0.19 connections/channels).
+    pending_restart: Mutex<Option<String>>,
     /// Profiles a running gateway was just asked to start serving.
     warming: Mutex<HashMap<String, Instant>>,
     /// Recent `tool.started` events for Crew's bridge tools, to tell which bot is calling
@@ -164,6 +173,81 @@ pub struct Inner {
     /// The gateway needs a restart before bots get the team tools.
     restart_hint: Mutex<bool>,
     pub rt: tokio::runtime::Handle,
+}
+
+/// A job in Hermes's own scheduler.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HermesJob {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub schedule: String,
+    pub enabled: bool,
+    pub next_run: String,
+    pub last_status: String,
+}
+
+impl HermesJob {
+    fn from_json(v: &Value) -> Self {
+        let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        HermesJob {
+            id: st("id"),
+            name: st("name"),
+            prompt: one_line(&st("prompt")).chars().take(120).collect(),
+            schedule: if st("schedule_display").is_empty() {
+                v.get("schedule").map(|s| s.to_string()).unwrap_or_default()
+            } else {
+                st("schedule_display")
+            },
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            next_run: st("next_run_at"),
+            last_status: st("last_status"),
+        }
+    }
+}
+
+/// A session as Hermes records it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HermesSession {
+    pub id: String,
+    /// Where it happened: api_server (Crew), telegram, discord, cli, …
+    pub source: String,
+    pub title: String,
+    pub messages: i64,
+    pub tool_calls: i64,
+    pub tokens: i64,
+    pub cost: Option<f64>,
+    pub last_active: Option<DateTime<Utc>>,
+}
+
+impl HermesSession {
+    fn from_json(v: &Value) -> Self {
+        let i = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let title = v
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .or_else(|| v.get("preview").and_then(Value::as_str))
+            .unwrap_or("");
+        HermesSession {
+            id: v.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+            source: v.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
+            title: one_line(title).chars().take(80).collect(),
+            messages: i("message_count"),
+            tool_calls: i("tool_call_count"),
+            tokens: i("input_tokens") + i("output_tokens"),
+            cost: v
+                .get("actual_cost_usd")
+                .and_then(Value::as_f64)
+                .or_else(|| v.get("estimated_cost_usd").and_then(Value::as_f64))
+                .filter(|c| *c > 0.0),
+            last_active: v
+                .get("last_active")
+                .or_else(|| v.get("started_at"))
+                .and_then(Value::as_f64)
+                .and_then(|t| DateTime::from_timestamp(t as i64, 0)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -217,6 +301,8 @@ impl Engine {
                 on_change: Mutex::new(None),
                 moods: Mutex::new(HashMap::new()),
                 warming: Mutex::new(HashMap::new()),
+                caps: Mutex::new(Value::Null),
+                pending_restart: Mutex::new(None),
                 crew_calls: Mutex::new(vec![]),
                 bridge_seen: Mutex::new(None),
                 restart_hint: Mutex::new(false),
@@ -428,6 +514,23 @@ impl Engine {
             }
         }
         let caps = self.client().capabilities().await.context("reading Hermes capabilities (is the API key right?)")?;
+        *self.inner.caps.lock().unwrap() = caps.clone();
+        // Newer Hermes wants an API key in each profile; find out now rather than on the first
+        // turn (the Tools and Library tabs ask profile routes too).
+        let probe = if self.per_bot_profiles() && !self.inner.profile_keys.load(Ordering::Relaxed) {
+            self.store().bots()?.into_iter().find(|b| b.profile() != "default")
+        } else {
+            None
+        };
+        if let Some(b) = probe {
+            let _ = self.write_profile(&b);
+            if let Err(e) = self.client().profile_model(b.profile()).await
+                && matches!(e.downcast_ref::<HermesError>(), Some(HermesError::Unauthorized))
+            {
+                self.inner.profile_keys.store(true, Ordering::Relaxed);
+                self.write_all_profiles()?;
+            }
+        }
         let runs = caps.pointer("/features/run_submission").and_then(Value::as_bool).unwrap_or(false);
         if !runs {
             bail!("this Hermes doesn't offer the Runs API (/v1/runs); update Hermes");
@@ -507,6 +610,9 @@ impl Engine {
                 bail!("{e}");
             }
         }
+        if b.primary && b.role != Role::Chief {
+            bail!("{} is the Chief of Staff: make another bot Chief of Staff first", b.name);
+        }
         if b.role == Role::Chief && !b.primary {
             // Making a bot Chief of Staff makes it the primary bot.
             self.store().set_primary(b.id)?;
@@ -547,6 +653,14 @@ impl Engine {
         let t = self.export_template(id)?;
         let mut copy = self.import_template(&BotTemplate { name: format!("{} copy", src.name), ..t })?;
         copy.section = src.section.clone();
+        // Same place in the team (a copy of the Chief becomes a Lead under it).
+        if src.primary {
+            copy.role = Role::Lead;
+            copy.reports_to = Some(src.id);
+        } else {
+            copy.role = src.role;
+            copy.reports_to = src.reports_to;
+        }
         self.update_bot(&copy)?;
         Ok(copy)
     }
@@ -649,6 +763,55 @@ impl Engine {
     }
 
     /// The user sends a message in a chat.
+    /// Send a message with files: each is copied into the shared workspace (uploads/<chat>/) and
+    /// the message says where, so the bot can read it with its file, vision or code tools.
+    pub fn send_with_files(&self, chat_id: ChatId, text: &str, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            return self.send(chat_id, text);
+        }
+        let hermes_ws = self.workspace_for_hermes();
+        let dir = self.inner.paths.workspace().join("uploads").join(chat_id.to_string());
+        let mut lines = vec![];
+        for f in files {
+            let meta = std::fs::metadata(f).with_context(|| format!("{}", f.display()))?;
+            anyhow::ensure!(meta.is_file(), "{} isn't a file", f.display());
+            anyhow::ensure!(meta.len() <= 200 * 1024 * 1024, "{} is over 200 MB", f.display());
+            let name = f.file_name().context("no file name")?.to_string_lossy().to_string();
+            let image = matches!(
+                f.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
+                Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+            );
+            match &hermes_ws {
+                Some(ws) => {
+                    std::fs::create_dir_all(&dir)?;
+                    let mut dest = dir.join(&name);
+                    let mut n = 2;
+                    while dest.exists() {
+                        let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let ext = f.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                        dest = dir.join(format!("{stem}-{n}{ext}"));
+                        n += 1;
+                    }
+                    std::fs::copy(f, &dest)?;
+                    let rel = dest.strip_prefix(self.inner.paths.workspace()).unwrap_or(&dest).to_string_lossy().to_string();
+                    let seen = format!("{}/{}", ws.trim_end_matches('/'), rel);
+                    lines.push(format!("Attached {}: {seen}", if image { "image" } else { "file" }));
+                }
+                None => {
+                    // A remote gateway can't see this computer's files: inline small text files.
+                    let body = std::fs::read(f)?;
+                    anyhow::ensure!(
+                        !image && body.len() <= 64 * 1024 && std::str::from_utf8(&body).is_ok(),
+                        "this Hermes gateway runs elsewhere and can't see your files; only small text files can be attached (inlined)"
+                    );
+                    lines.push(format!("Attached file {name}:\n```\n{}\n```", String::from_utf8_lossy(&body)));
+                }
+            }
+        }
+        let text = if text.trim().is_empty() { lines.join("\n") } else { format!("{}\n\n{}", text.trim(), lines.join("\n")) };
+        self.send(chat_id, &text)
+    }
+
     pub fn send(&self, chat_id: ChatId, text: &str) -> Result<()> {
         let text = text.trim();
         if text.is_empty() {
@@ -879,6 +1042,22 @@ impl Engine {
         self.emit(EngineEvent::RunStarted { bot: bot.id, run_id: run_id.clone() });
 
         let outcome = self.follow_run(&bot, &profile, &run_id, chat.id, turn.background()).await;
+        let reasoning = {
+            // Hermes 0.21 also relays a preview of the model's visible text as reasoning; keep
+            // only what isn't in the reply itself.
+            let raw = self.live(bot.id).map(|l| l.reasoning).unwrap_or_default();
+            let reply_norm = outcome.as_ref().map(|t| norm_ws(t)).unwrap_or_default();
+            raw.split("\n\n")
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .filter(|b| {
+                    let n = norm_ws(b);
+                    let n = n.trim_end_matches('…');
+                    n.len() < 3 || !reply_norm.contains(n)
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
         {
             // What the bot's character shows for the next few seconds.
             let mood = match (&outcome, &turn.kind) {
@@ -903,6 +1082,9 @@ impl Engine {
                 let mut posted: Option<MsgId> = None;
                 if !quiet && !text.trim().is_empty() {
                     let mut meta = json!({"run_id": run_id});
+                    if !reasoning.trim().is_empty() {
+                        meta["reasoning"] = json!(reasoning.trim().chars().take(20_000).collect::<String>());
+                    }
                     if let TurnKind::Routine { routine, .. } = turn.kind {
                         meta["routine"] = json!(routine);
                     }
@@ -1051,7 +1233,24 @@ impl Engine {
                     }
                 }
                 RunEvent::Approval(a) => self.on_approval(bot, profile, run_id, chat, background, a).await,
-                RunEvent::ApprovalResponded { .. } | RunEvent::Reasoning(_) | RunEvent::Subagent { .. } | RunEvent::Other(_) => {}
+                RunEvent::Reasoning { text: t, block } => {
+                    if let Some(l) = self.inner.live.lock().unwrap().get_mut(&bot.id) {
+                        if block && !l.reasoning.is_empty() {
+                            l.reasoning.push_str("\n\n");
+                        }
+                        l.reasoning.push_str(&t);
+                    }
+                    self.bump();
+                }
+                RunEvent::Subagent { kind, summary } => {
+                    let line =
+                        if kind.ends_with("start") { format!("Delegated: {summary}") } else { format!("Sub-agent finished: {summary}") };
+                    if let Some(l) = self.inner.live.lock().unwrap().get_mut(&bot.id) {
+                        l.subagents.push(crate::engine::one_line(&line));
+                    }
+                    let _ = self.add(chat, Author::Bot(bot.id), MsgKind::Tool, &line, json!({"tool": "delegate_task", "status": if kind.ends_with("start") { "running" } else { "done" }, "run_id": run_id}));
+                }
+                RunEvent::ApprovalResponded { .. } | RunEvent::Other(_) => {}
                 e if e.is_terminal() => {
                     terminal = Some(e);
                     break;
@@ -1706,11 +1905,16 @@ impl Engine {
         let today = local.date();
         let after_time = local.time() >= chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap_or_default();
         let mut last = self.inner.last_checkin.lock().unwrap();
+        if last.is_none() {
+            // Remembered across restarts: one check-in a day, not one per launch.
+            *last = self.store().get_state("last_checkin").ok().flatten().and_then(|d| d.parse().ok());
+        }
         if !force && (!after_time || *last == Some(today)) {
             return false;
         }
         *last = Some(today);
         drop(last);
+        let _ = self.store().set_state("last_checkin", &today.to_string());
         self.check_in_now()
     }
 
@@ -1722,8 +1926,8 @@ impl Engine {
         let Ok(chat) = self.store().dm_chat(primary.id) else { return false };
         let mut state = String::from("Team state:\n");
         let bots = self.store().bots().unwrap_or_default();
-        for b in &bots {
-            state.push_str(&format!("- {}: {}\n", b.name, self.status_line(b)));
+        for b in bots.iter().filter(|b| b.id != primary.id) {
+            state.push_str(&format!("- {} ({}): {}\n", b.name, b.role.label(), self.status_line(b)));
         }
         let open = self.store().handoffs(true).unwrap_or_default();
         if !open.is_empty() {
@@ -1795,6 +1999,18 @@ impl Engine {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         eprintln!("crew: Hermes hasn't connected to the team bridge; restarting the gateway");
+        if let Err(e) = self.restart_gateway().await {
+            self.set_state(BackendState::Error(format!("restarting Hermes: {e:#}")));
+        }
+    }
+
+    /// Restart a gateway Crew manages (container or local process) and wait until it answers.
+    pub async fn restart_gateway(&self) -> Result<()> {
+        let cfg = self.config();
+        if !cfg.backend.is_managed() {
+            bail!("Crew doesn't manage this Hermes gateway: restart it yourself (hermes gateway restart)");
+        }
+        self.set_state(BackendState::Starting("Restarting Hermes…".into()));
         let res: Result<()> = async {
             match cfg.backend {
                 BackendMode::Container => ContainerLauncher::new(&cfg, &self.inner.paths)?.restart().await?,
@@ -1807,9 +2023,240 @@ impl Engine {
             wait_healthy(&self.client(), Duration::from_secs(180)).await
         }
         .await;
-        if let Err(e) = res {
-            self.set_state(BackendState::Error(format!("restarting Hermes: {e:#}")));
+        match res {
+            Ok(()) => {
+                *self.inner.pending_restart.lock().unwrap() = None;
+                self.connect().await
+            }
+            Err(e) => {
+                self.set_state(BackendState::Error(format!("restarting Hermes: {e:#}")));
+                Err(e)
+            }
         }
+    }
+
+    // ------------------------------------------------------------ Hermes features per bot
+
+    /// Hermes 0.21+ (has `run_steer`): per-profile MCP discovery, hot-served channels, steering.
+    pub fn hermes_is_modern(&self) -> bool {
+        self.inner.caps.lock().unwrap().pointer("/features/run_steer").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    pub fn can_steer(&self) -> bool {
+        self.hermes_is_modern()
+    }
+
+    pub fn pending_restart(&self) -> Option<String> {
+        self.inner.pending_restart.lock().unwrap().clone()
+    }
+
+    fn need_restart(&self, why: &str) {
+        *self.inner.pending_restart.lock().unwrap() = Some(why.to_string());
+        self.bump();
+    }
+
+    fn bot_dir(&self, bot: &Bot) -> Result<PathBuf> {
+        self.profile_dir(bot).context(
+            "bots share the gateway's default profile here: set the gateway's HERMES_HOME in Settings › Hermes to give each bot its own",
+        )
+    }
+
+    /// A profile-route call that, if Hermes wants per-profile keys after all, adds them and retries.
+    async fn on_profile<T, F, Fut>(&self, bot: &Bot, f: F) -> Result<T>
+    where
+        F: Fn(HermesClient, String) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let profile = self.profile_for(bot);
+        match f(self.client(), profile.clone()).await {
+            Err(e)
+                if matches!(e.downcast_ref::<HermesError>(), Some(HermesError::Unauthorized))
+                    && profile != "default"
+                    && !self.inner.profile_keys.swap(true, Ordering::Relaxed) =>
+            {
+                self.write_all_profiles()?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                f(self.client(), profile).await
+            }
+            r => r,
+        }
+    }
+
+    /// The toolsets Hermes gives this bot (live from Hermes).
+    pub async fn toolsets(&self, bot: &Bot) -> Result<Vec<features::Toolset>> {
+        self.on_profile(bot, |c, p| async move { c.toolsets(&p).await }).await
+    }
+
+    /// Give a bot exactly these toolsets (None = Hermes's defaults). Takes effect on its next turn.
+    pub fn set_toolsets(&self, bot: &Bot, enabled: Option<&[String]>) -> Result<()> {
+        features::set_toolsets(&self.bot_dir(bot)?, enabled)
+    }
+
+    pub fn reasoning_effort(&self, bot: &Bot) -> String {
+        self.profile_dir(bot).map(|d| features::reasoning_effort(&d)).unwrap_or_default()
+    }
+
+    pub fn set_reasoning_effort(&self, bot: &Bot, level: &str) -> Result<()> {
+        features::set_reasoning_effort(&self.bot_dir(bot)?, level)
+    }
+
+    /// A bot's skills: its own folder plus what Hermes reports (`extra`, from `/v1/skills`).
+    pub fn bot_skills(&self, bot: &Bot, extra: &[(String, String)]) -> Vec<features::SkillInfo> {
+        self.profile_dir(bot).map(|d| features::skills(&d, extra)).unwrap_or_default()
+    }
+
+    pub async fn hermes_skills(&self, bot: &Bot) -> Vec<(String, String)> {
+        self.on_profile(bot, |c, p| async move { c.skills(&p).await }).await.unwrap_or_default()
+    }
+
+    pub fn set_skill_enabled(&self, bot: &Bot, name: &str, on: bool) -> Result<()> {
+        features::set_skill_enabled(&self.bot_dir(bot)?, name, on)
+    }
+
+    pub fn write_skill(&self, bot: &Bot, name: &str, description: &str, steps: &str) -> Result<PathBuf> {
+        features::write_skill(&self.bot_dir(bot)?, name, description, steps)
+    }
+
+    pub fn copy_skill(&self, skill_dir: &std::path::Path, to: &Bot) -> Result<PathBuf> {
+        features::copy_skill(skill_dir, &self.bot_dir(to)?)
+    }
+
+    /// A bot's own MCP connections.
+    pub fn connections(&self, bot: &Bot) -> Vec<features::McpServer> {
+        self.profile_dir(bot).map(|d| features::mcp_servers(&d.join("config.yaml"))).unwrap_or_default()
+    }
+
+    /// Add or replace one of a bot's MCP connections. Hermes 0.21 connects it within a minute; 0.19
+    /// discovers MCP servers from the root config at start-up only, so Crew declares it there too
+    /// (the profile entry is what switches it on for this bot) and asks for a restart.
+    pub fn add_connection(&self, bot: &Bot, server: &features::McpServer) -> Result<()> {
+        server.validate()?;
+        let dir = self.bot_dir(bot)?;
+        let home = self.config().hermes_home(&self.inner.paths).context("no HERMES_HOME")?;
+        let root = home.join("config.yaml");
+        if !self.hermes_is_modern()
+            && let Some(existing) = features::mcp_servers(&root).into_iter().find(|s| s.name == server.name)
+            && existing != *server
+        {
+            bail!("another bot already uses the name \"{}\" for a different server; pick another name", server.name);
+        }
+        features::put_mcp_server(&dir.join("config.yaml"), server)?;
+        if !self.hermes_is_modern() {
+            features::put_mcp_server(&root, server)?;
+            self.need_restart(&format!("Restart Hermes to connect {} to {}", bot.name, server.name));
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn remove_connection(&self, bot: &Bot, name: &str) -> Result<()> {
+        let dir = self.bot_dir(bot)?;
+        features::remove_mcp_server(&dir.join("config.yaml"), name)?;
+        if !self.hermes_is_modern()
+            && let Some(home) = self.config().hermes_home(&self.inner.paths)
+        {
+            // Keep it in the root while another bot still uses it.
+            let others =
+                self.store().bots()?.into_iter().filter(|b| b.id != bot.id).any(|b| self.connections(&b).iter().any(|s| s.name == name));
+            if !others {
+                features::remove_mcp_server(&home.join("config.yaml"), name)?;
+            }
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn channel(&self, bot: &Bot, kind: features::ChannelKind) -> features::Channel {
+        self.profile_dir(bot).map(|d| features::channel(&d, kind)).unwrap_or_default()
+    }
+
+    /// Connect a bot to Telegram/Discord/Slack (empty token disconnects). Each bot needs its own
+    /// platform bot: Hermes refuses two profiles polling the same token.
+    pub fn set_channel(&self, bot: &Bot, kind: features::ChannelKind, ch: &features::Channel) -> Result<()> {
+        let dir = self.bot_dir(bot)?;
+        if ch.is_set() {
+            for other in self.store().bots()?.into_iter().filter(|b| b.id != bot.id) {
+                if self.channel(&other, kind).token.trim() == ch.token.trim() {
+                    bail!("{} already uses this {} bot; each teammate needs its own", other.name, kind.label());
+                }
+            }
+        }
+        features::set_channel(&dir, kind, ch)?;
+        if self.hermes_is_modern() {
+            // 0.21 rescans served profiles' credentials; nudge it now.
+            if let Some(home) = self.config().hermes_home(&self.inner.paths) {
+                std::thread::spawn(move || crate::hermes::home::rescan_profiles(&home, Duration::from_secs(8)));
+            }
+        } else {
+            self.need_restart(&format!("Restart Hermes so {} picks up its {} connection", bot.name, kind.label()));
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// Hermes's own record of a bot's sessions: Crew chats plus anything from its channels.
+    pub async fn hermes_sessions(&self, bot: &Bot) -> Result<Vec<HermesSession>> {
+        let v = self.on_profile(bot, |c, p| async move { c.sessions(&p, 50).await }).await?;
+        Ok(v.iter().map(HermesSession::from_json).collect())
+    }
+
+    /// (role, text) lines of one Hermes session.
+    pub async fn session_messages(&self, bot: &Bot, id: &str) -> Result<Vec<(String, String)>> {
+        let id = id.to_string();
+        let v = self
+            .on_profile(bot, |c, p| {
+                let id = id.clone();
+                async move { c.session_messages(&p, &id).await }
+            })
+            .await?;
+        Ok(v.iter()
+            .filter_map(|m| {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+                let content = m.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let tool = m.get("tool_name").and_then(Value::as_str).unwrap_or("");
+                let calls: Vec<String> = m
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|c| c.pointer("/function/name").and_then(Value::as_str).map(String::from)).collect())
+                    .unwrap_or_default();
+                match role.as_str() {
+                    "user" | "assistant" if !content.is_empty() => Some((role, content)),
+                    "assistant" if !calls.is_empty() => Some(("tool".into(), format!("called {}", calls.join(", ")))),
+                    "tool" => Some(("tool".into(), format!("{tool}: {}", content.chars().take(300).collect::<String>()))),
+                    _ => None,
+                }
+            })
+            .collect())
+    }
+
+    /// Jobs the bot scheduled in Hermes's own cron (its `cronjob` tool), as opposed to Crew routines.
+    pub async fn hermes_jobs(&self, bot: &Bot) -> Result<Vec<HermesJob>> {
+        let v = self.on_profile(bot, |c, p| async move { c.jobs(&p).await }).await?;
+        Ok(v.iter().map(HermesJob::from_json).collect())
+    }
+
+    pub async fn hermes_job_action(&self, bot: &Bot, id: &str, action: &str) -> Result<()> {
+        anyhow::ensure!(matches!(action, "pause" | "resume" | "run" | "delete"), "unknown job action {action}");
+        let (id, action) = (id.to_string(), action.to_string());
+        self.on_profile(bot, |c, p| {
+            let (id, action) = (id.clone(), action.clone());
+            async move { c.job_action(&p, &id, &action).await }
+        })
+        .await
+    }
+
+    /// Add the user's message to the work a bot is doing right now (Hermes 0.21 steering).
+    /// Returns false when there's no run to steer; the caller then sends it as a normal message.
+    pub async fn steer(&self, bot: BotId, text: &str) -> Result<bool> {
+        let Some(live) = self.live(bot) else { return Ok(false) };
+        if !self.can_steer() {
+            return Ok(false);
+        }
+        let ok = self.client().steer(&live.profile, &live.run_id, text).await?;
+        if ok {
+            self.add(live.chat, Author::User, MsgKind::Text, text, json!({"steer": true}))?;
+        }
+        Ok(ok)
     }
 
     // ------------------------------------------------------------ bridge identity
@@ -1900,6 +2347,10 @@ impl Engine {
         self.set_memory(&primary, &agent, &user)?;
         Ok(n)
     }
+}
+
+fn norm_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn one_line(s: &str) -> String {

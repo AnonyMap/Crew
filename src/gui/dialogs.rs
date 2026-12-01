@@ -96,6 +96,8 @@ pub enum Dialog {
     ChoosePrimary(Option<BotId>),
     ImportTemplate(String),
     Confirm(Confirm),
+    /// A Hermes session's transcript (title, lines once loaded).
+    Transcript(String, Option<Result<Vec<(String, String)>, String>>),
 }
 
 #[derive(Default)]
@@ -490,6 +492,37 @@ impl CrewApp {
                     close = true;
                 }
             }),
+            Dialog::Transcript(title, lines) => modal(&ctx, "Hermes session", 620.0, |ui| {
+                ui.label(RichText::new(title.as_str()).strong());
+                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| match lines {
+                    None => {
+                        ui.label(RichText::new("Loading…").color(p.muted));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e.as_str()).color(p.danger));
+                    }
+                    Some(Ok(v)) => {
+                        if v.is_empty() {
+                            ui.label(RichText::new("No messages.").color(p.muted));
+                        }
+                        for (role, text) in v {
+                            let (who, color) = match role.as_str() {
+                                "user" => ("Person", p.accent),
+                                "assistant" => ("Bot", p.text),
+                                _ => ("Tool", p.muted),
+                            };
+                            ui.label(RichText::new(who).small().strong().color(color));
+                            ui.add(
+                                egui::Label::new(RichText::new(text.as_str()).color(if role == "tool" { p.muted } else { p.text })).wrap(),
+                            );
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            }),
             Dialog::Members(chat, members) => modal(&ctx, "Group members", 420.0, |ui| {
                 for b in self.bots.clone() {
                     let mut on = members.contains(&b.id);
@@ -547,11 +580,23 @@ impl CrewApp {
             }),
             Dialog::Confirm(c) => {
                 let (title, body, button) = match c {
-                    Confirm::DeleteBot(_, n) => (
-                        format!("Delete {n}?"),
-                        "This erases its profile, conversations, memory, routines and Hermes profile folder. Files and sign-ins on the shared computer stay. This can't be undone; Hide from sidebar keeps everything instead.".to_string(),
-                        "Delete bot",
-                    ),
+                    Confirm::DeleteBot(id, n) => {
+                        let team = {
+                            let org = crate::org::Org::new(&self.bots);
+                            let reports = org.reports(*id).len();
+                            let chief = org.get(*id).is_some_and(|b| b.primary);
+                            match (chief, reports) {
+                                (true, _) => " It's your Chief of Staff: pick a new one afterwards (right-click a bot › Make Chief of Staff).".to_string(),
+                                (false, 0) => String::new(),
+                                (false, n) => format!(" Its {n} direct report(s) move up to its manager."),
+                            }
+                        };
+                        (
+                            format!("Delete {n}?"),
+                            format!("This erases its profile, conversations, memory, routines and Hermes profile folder. Files and sign-ins on the shared computer stay. This can't be undone; Hide from sidebar keeps everything instead.{team}"),
+                            "Delete bot",
+                        )
+                    }
                     Confirm::DeleteGroup(_, n) => (format!("Delete {n}?"), "The group's messages are deleted. The bots and their own chats stay.".into(), "Delete group"),
                     Confirm::Reset(_) => ("Reset this conversation?".into(), "Clears what's sent to the bot as history and starts a new Hermes session. Memory, files, routines and settings are kept.".into(), "Reset"),
                 };

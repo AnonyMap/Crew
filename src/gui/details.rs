@@ -38,6 +38,14 @@ impl DetailsDraft {
 }
 
 impl CrewApp {
+    fn load_jobs(&mut self, bot: &Bot) {
+        let (e, b, tx) = (self.engine.clone(), bot.clone(), self.tx.clone());
+        self.spawn(async move {
+            let r = e.hermes_jobs(&b).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(super::UiMsg::Jobs(b.id, r));
+        });
+    }
+
     pub(super) fn details_pane(&mut self, ui: &mut Ui) {
         let p = theme::palette(self.dark());
         let Some(chat) = self.current_chat() else { return };
@@ -53,6 +61,7 @@ impl CrewApp {
             for (t, label) in [
                 (DetailsTab::Details, "Details"),
                 (DetailsTab::Library, "Library"),
+                (DetailsTab::Tools, "Tools"),
                 (DetailsTab::Memory, "Memory"),
                 (DetailsTab::Handoffs, "Handoffs"),
             ] {
@@ -65,6 +74,7 @@ impl CrewApp {
         egui::ScrollArea::vertical().id_salt("details_scroll").auto_shrink(false).show(ui, |ui| match self.details_tab {
             DetailsTab::Details => self.details_tab_profile(ui, &bot),
             DetailsTab::Library => self.details_tab_library(ui, &bot),
+            DetailsTab::Tools => self.details_tab_tools(ui, &bot),
             DetailsTab::Memory => self.details_tab_memory(ui, &bot),
             DetailsTab::Handoffs => self.details_tab_handoffs(ui, &bot),
         });
@@ -92,6 +102,10 @@ impl CrewApp {
             ui.label(RichText::new("Role").small().color(p.muted));
             let r = egui::ComboBox::from_id_salt(("role", bot.id)).selected_text(bot.role.label()).show_ui(ui, |ui| {
                 for r in crate::org::ROLES {
+                    // The Chief steps down by another bot becoming Chief.
+                    if bot.primary && r != Role::Chief {
+                        continue;
+                    }
                     if ui.selectable_label(bot.role == r, r.label()).on_hover_text(r.duties()).clicked() && bot.role != r {
                         let mut b = bot.clone();
                         b.role = r;
@@ -189,6 +203,36 @@ impl CrewApp {
         let job_dirty = self.details.description != bot.description || self.details.model.trim() != bot.model;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Model").small().color(p.muted));
+            let models = self.settings.models.clone();
+            let m = ui.menu_button("Pick", |ui| match &models {
+                Some(Ok(list)) => {
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        if ui.button("Provider default").clicked() {
+                            self.details.model.clear();
+                            ui.close();
+                        }
+                        for m in list {
+                            if ui.button(m).clicked() {
+                                self.details.model = m.clone();
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).small());
+                }
+                None => {
+                    ui.label(RichText::new("Loading models…").small());
+                }
+            });
+            if m.response.clicked() && !matches!(self.settings.models, Some(Ok(_))) {
+                let (ps, tx) = (self.config().provider.clone(), self.tx.clone());
+                self.settings.models = None;
+                self.spawn(async move {
+                    let _ = tx.send(super::UiMsg::Models(crate::provider::list_models(&ps).await.map_err(|e| format!("{e:#}"))));
+                });
+            }
             let r = ui.add(egui::TextEdit::singleline(&mut self.details.model).hint_text("provider default").desired_width(f32::INFINITY));
             super::a11y_label(&r, "Model override");
         });
@@ -373,6 +417,59 @@ impl CrewApp {
                 });
             });
 
+        // Jobs the bot scheduled itself with Hermes's cronjob tool (not Crew routines).
+        ui.add_space(6.0);
+        let loaded = self.jobs.as_ref().filter(|(b, _)| *b == bot.id).map(|(_, r)| r.clone());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Scheduled in Hermes").small().strong());
+            if ui
+                .small_button(if loaded.is_some() { "Refresh" } else { "Show" })
+                .on_hover_text("Jobs the bot set up with Hermes's own scheduler")
+                .clicked()
+            {
+                self.load_jobs(bot);
+            }
+        });
+        match loaded {
+            Some(Ok(jobs)) if jobs.is_empty() => {
+                ui.label(RichText::new("None.").small().color(p.muted));
+            }
+            Some(Ok(jobs)) => {
+                for j in jobs {
+                    let title = if j.name.is_empty() { j.prompt.clone() } else { j.name.clone() };
+                    ui.label(RichText::new(format!("{title} · {}{}", j.schedule, if j.enabled { "" } else { " · paused" })).small())
+                        .on_hover_text(format!("{}\nNext: {}\nLast: {}", j.prompt, j.next_run, j.last_status));
+                    ui.horizontal(|ui| {
+                        let mut act = None;
+                        if ui.small_button(if j.enabled { "Pause" } else { "Resume" }).clicked() {
+                            act = Some(if j.enabled { "pause" } else { "resume" });
+                        }
+                        if ui.small_button("Run now").clicked() {
+                            act = Some("run");
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            act = Some("delete");
+                        }
+                        if let Some(a) = act {
+                            let (e, b, tx, id) = (self.engine.clone(), bot.clone(), self.tx.clone(), j.id.clone());
+                            self.spawn(async move {
+                                let r = e.hermes_job_action(&b, &id, a).await;
+                                if let Err(err) = r {
+                                    let _ = tx.send(super::UiMsg::Toast(format!("{err:#}")));
+                                }
+                                let jobs = e.hermes_jobs(&b).await.map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(super::UiMsg::Jobs(b.id, jobs));
+                            });
+                        }
+                    });
+                }
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Couldn't ask Hermes: {e}")).small().color(p.muted));
+            }
+            None => {}
+        }
+
         ui.add_space(12.0);
         ui.label(RichText::new("Hermes profile").strong());
         let profile = if self.engine.per_bot_profiles() { bot.profile().to_string() } else { "default (shared)".into() };
@@ -381,14 +478,8 @@ impl CrewApp {
             if ui.small_button("Open profile folder").clicked() {
                 let _ = open::that(&dir);
             }
-            if let Some(w) = self.engine.home_writer() {
-                let skills = w.skills(bot.profile());
-                if !skills.is_empty() {
-                    ui.label(RichText::new(format!("Skills ({})", skills.len())).small().strong());
-                    for (n, d) in skills.iter().take(30) {
-                        ui.label(RichText::new(format!("• {n}: {d}")).small().color(p.muted));
-                    }
-                }
+            if ui.small_button("Toolsets, skills, connections and channels…").clicked() {
+                self.details_tab = DetailsTab::Tools;
             }
         }
     }
@@ -403,29 +494,48 @@ impl CrewApp {
         if ui.small_button("Open workspace").clicked() {
             let _ = open::that(&ws);
         }
-        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = vec![];
-        let mut stack = vec![(ws.clone(), 0)];
-        while let Some((d, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name == "node_modules" || name == "target" {
-                    continue;
-                }
-                if path.is_dir() {
-                    if depth < 4 {
-                        stack.push((path, depth + 1));
+        let stale =
+            self.library_cache.as_ref().is_none_or(|(b, at, _, _)| *b != bot.id || at.elapsed() > std::time::Duration::from_secs(3));
+        if stale {
+            let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = vec![];
+            let mut stack = vec![(ws.clone(), 0)];
+            while let Some((d, depth)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let path = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || name == "node_modules" || name == "target" {
+                        continue;
                     }
-                } else if let Ok(m) = e.metadata() {
-                    files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), path));
+                    if path.is_dir() {
+                        if depth < 4 {
+                            stack.push((path, depth + 1));
+                        }
+                    } else if let Ok(m) = e.metadata() {
+                        files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), path));
+                    }
+                }
+                if files.len() > 2000 {
+                    break;
                 }
             }
-            if files.len() > 2000 {
-                break;
-            }
+            files.sort_by_key(|f| std::cmp::Reverse(f.0));
+            files.truncate(30);
+            let re = regex::Regex::new(r"https?://[^\s)>\]]+").expect("regex");
+            let dm = self.dm_of.get(&bot.id).copied().unwrap_or_default();
+            let msgs = self.engine.store().messages(dm, 400).unwrap_or_default();
+            let mut links: Vec<String> = msgs
+                .iter()
+                .filter(|m| m.author == crate::store::Author::Bot(bot.id))
+                .flat_map(|m| re.find_iter(&m.text).map(|x| x.as_str().trim_end_matches(['.', ',']).to_string()).collect::<Vec<_>>())
+                .collect();
+            links.reverse();
+            let mut seen = std::collections::HashSet::new();
+            links.retain(|l| seen.insert(l.clone()));
+            self.library_cache = Some((bot.id, std::time::Instant::now(), files, links));
         }
-        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let (files, links) = self.library_cache.as_ref().map(|(_, _, f, l)| (f.clone(), l.clone())).unwrap_or_default();
+
         ui.add_space(4.0);
         if files.is_empty() {
             ui.label(RichText::new("No files yet.").small().color(p.muted));
@@ -437,17 +547,66 @@ impl CrewApp {
             }
         }
         ui.add_space(10.0);
+        ui.label(RichText::new("Hermes sessions").strong());
+        ui.label(
+            RichText::new("Hermes's own record of this bot's conversations, including ones from its channels (Telegram, Discord, Slack).")
+                .small()
+                .color(p.muted),
+        );
+        let loaded = self.sessions.as_ref().filter(|(b, _)| *b == bot.id).map(|(_, r)| r.clone());
+        if ui.small_button(if loaded.is_some() { "Refresh" } else { "Show sessions" }).clicked() {
+            let (e, b, tx) = (self.engine.clone(), bot.clone(), self.tx.clone());
+            self.spawn(async move {
+                let r = e.hermes_sessions(&b).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(super::UiMsg::Sessions(b.id, r));
+            });
+        }
+        match loaded {
+            Some(Ok(list)) => {
+                if list.is_empty() {
+                    ui.label(RichText::new("None yet.").small().color(p.muted));
+                }
+                let cost: f64 = list.iter().filter_map(|s| s.cost).sum();
+                if cost > 0.0 {
+                    ui.label(RichText::new(format!("Estimated cost of these sessions: ${cost:.4}")).small().color(p.muted));
+                }
+                for sess in list.iter().take(25) {
+                    let src = match sess.source.as_str() {
+                        "api_server" | "" => "Crew".to_string(),
+                        s => {
+                            let mut c = s.chars();
+                            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+                        }
+                    };
+                    let when =
+                        sess.last_active.map(|t| t.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string()).unwrap_or_default();
+                    let label = format!(
+                        "{src} · {when} · {} msgs · {}",
+                        sess.messages,
+                        if sess.title.is_empty() { "(untitled)" } else { &sess.title }
+                    );
+                    if ui
+                        .add(egui::Button::new(RichText::new(label).small()).frame(false))
+                        .on_hover_text(format!("{} · {} tool calls · {} tokens", sess.id, sess.tool_calls, sess.tokens))
+                        .clicked()
+                    {
+                        let title = format!("{} · {}", src, sess.id);
+                        self.dialog = Some(super::Dialog::Transcript(title.clone(), None));
+                        let (e, b, tx, id) = (self.engine.clone(), bot.clone(), self.tx.clone(), sess.id.clone());
+                        self.spawn(async move {
+                            let r = e.session_messages(&b, &id).await.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(super::UiMsg::Transcript(title, r));
+                        });
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Couldn't ask Hermes: {e}")).small().color(p.muted));
+            }
+            None => {}
+        }
+        ui.add_space(10.0);
         ui.label(RichText::new("Links this bot sent").strong());
-        let re = regex::Regex::new(r"https?://[^\s)>\]]+").expect("regex");
-        let dm = self.engine.store().dm_chat(bot.id).map(|c| c.id).unwrap_or_default();
-        let msgs = self.engine.store().messages(dm, 400).unwrap_or_default();
-        let mut links: Vec<String> = msgs
-            .iter()
-            .filter(|m| m.author == crate::store::Author::Bot(bot.id))
-            .flat_map(|m| re.find_iter(&m.text).map(|x| x.as_str().trim_end_matches(['.', ',']).to_string()).collect::<Vec<_>>())
-            .collect();
-        links.reverse();
-        links.dedup();
         if links.is_empty() {
             ui.label(RichText::new("None yet.").small().color(p.muted));
         }

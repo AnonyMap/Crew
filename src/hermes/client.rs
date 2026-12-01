@@ -267,6 +267,70 @@ impl HermesClient {
         Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default())
     }
 
+    /// The toolsets a profile's API-server runs get (`/v1/toolsets`).
+    pub async fn toolsets(&self, profile: &str) -> Result<Vec<crate::hermes::features::Toolset>> {
+        let r = self
+            .get(self.url(profile, "/v1/toolsets"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| HermesError::Unreachable(e.without_url().to_string()))?;
+        let v = Self::check(r, profile).await?;
+        Ok(crate::hermes::features::parse_toolsets(&v))
+    }
+
+    /// Add guidance to a run in progress (Hermes 0.21+). Ok(false) when the run no longer takes it.
+    pub async fn steer(&self, profile: &str, run_id: &str, text: &str) -> Result<bool> {
+        let r = self
+            .post(self.url(profile, &format!("/v1/runs/{run_id}/steer")))
+            .json(&json!({ "input": text }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| HermesError::Unreachable(e.without_url().to_string()))?;
+        if matches!(r.status().as_u16(), 404 | 405 | 409) {
+            return Ok(false);
+        }
+        let v = Self::check(r, profile).await?;
+        Ok(v.get("accepted").and_then(Value::as_bool).unwrap_or(true))
+    }
+
+    /// One Hermes session's messages (`/api/sessions/{id}/messages`).
+    pub async fn session_messages(&self, profile: &str, id: &str) -> Result<Vec<Value>> {
+        let r = self
+            .get(self.url(profile, &format!("/api/sessions/{}/messages", urlencoding(id))))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| HermesError::Unreachable(e.without_url().to_string()))?;
+        let v = Self::check(r, profile).await?;
+        Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// Jobs a profile scheduled in Hermes's own cron (`/api/jobs`).
+    pub async fn jobs(&self, profile: &str) -> Result<Vec<Value>> {
+        let r = self
+            .get(self.url(profile, "/api/jobs"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| HermesError::Unreachable(e.without_url().to_string()))?;
+        let v = Self::check(r, profile).await?;
+        Ok(v.get("jobs").or_else(|| v.get("data")).and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// pause | resume | run | delete one of those jobs.
+    pub async fn job_action(&self, profile: &str, id: &str, action: &str) -> Result<()> {
+        let path = format!("/api/jobs/{}", urlencoding(id));
+        let req = match action {
+            "delete" => self.http.delete(self.url(profile, &path)).bearer_auth(&self.key),
+            a => self.post(self.url(profile, &format!("{path}/{a}"))).json(&json!({})),
+        };
+        let r = req.timeout(Duration::from_secs(15)).send().await.map_err(|e| HermesError::Unreachable(e.without_url().to_string()))?;
+        Self::check(r, profile).await?;
+        Ok(())
+    }
+
     /// Skills a profile has (`/v1/skills`).
     pub async fn skills(&self, profile: &str) -> Result<Vec<(String, String)>> {
         let r = self
@@ -288,6 +352,12 @@ impl HermesClient {
             .filter(|(n, _)| !n.is_empty())
             .collect())
     }
+}
+
+fn urlencoding(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
 }
 
 #[cfg(test)]

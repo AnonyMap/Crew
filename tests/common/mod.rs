@@ -41,6 +41,13 @@ pub struct MockHermes {
     pub stops: Mutex<Vec<String>>,
     /// Reject profile routes with 401 unless the profile .env has API_SERVER_KEY (newer Hermes).
     pub require_profile_keys: bool,
+    /// Behave like Hermes 0.21 (advertise run_steer, accept steering).
+    pub modern: std::sync::atomic::AtomicBool,
+    /// Steering received: (run_id, text).
+    pub steers: Mutex<Vec<(String, String)>>,
+    /// Hermes cron jobs (one, created by a bot), and actions taken on them.
+    pub jobs: Mutex<Vec<Value>>,
+    pub job_actions: Mutex<Vec<String>>,
 }
 
 pub struct MockHandle {
@@ -88,11 +95,116 @@ async fn health() -> &'static str {
     "{\"status\": \"ok\"}"
 }
 
-async fn caps(headers: HeaderMap) -> Response {
+async fn caps(State(st): State<Arc<MockHermes>>, headers: HeaderMap) -> Response {
     if !authed(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    axum::Json(json!({"object": "hermes.api_server.capabilities", "features": {"run_submission": true, "run_events_sse": true, "run_approval_response": true}})).into_response()
+    let modern = st.modern.load(std::sync::atomic::Ordering::Relaxed);
+    axum::Json(json!({"object": "hermes.api_server.capabilities", "features": {"run_submission": true, "run_events_sse": true, "run_approval_response": true, "run_steer": modern}})).into_response()
+}
+
+fn profile_config(st: &MockHermes, p: &str) -> Value {
+    let Some(home) = &st.home else { return Value::Null };
+    let path = if p == "default" { home.join("config.yaml") } else { home.join("profiles").join(p).join("config.yaml") };
+    std::fs::read_to_string(path).ok().and_then(|t| serde_yaml::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)
+}
+
+/// `/v1/toolsets`: three toolsets, enabled per the profile's platform_toolsets.api_server.
+async fn toolsets_p(State(st): State<Arc<MockHermes>>, headers: HeaderMap, Path(p): Path<String>) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !profile_key_ok(&st, &p) {
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": {"message": "Invalid API key"}}))).into_response();
+    }
+    let cfg = profile_config(&st, &p);
+    let explicit: Option<Vec<String>> = cfg
+        .pointer("/platform_toolsets/api_server")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    let data: Vec<Value> = [("web", "🔍 Web Search", true), ("terminal", "💻 Terminal & Processes", true), ("tts", "🔊 Text-to-Speech", false)]
+        .iter()
+        .map(|(n, l, default_on)| {
+            let on = explicit.as_ref().map(|e| e.iter().any(|x| x == n)).unwrap_or(*default_on);
+            json!({"name": n, "label": l, "description": format!("{n} tools"), "enabled": on, "configured": *n != "tts", "tools": [format!("{n}_tool")]})
+        })
+        .collect();
+    axum::Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn skills_p(headers: HeaderMap) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(
+        json!({"object": "list", "data": [{"name": "bundled-research", "description": "Research with sources", "category": "research"}]}),
+    )
+    .into_response()
+}
+
+async fn sessions_p(headers: HeaderMap, Path(p): Path<String>) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(json!({"object": "list", "data": [
+        {"id": format!("crew-{p}-c1-e0"), "source": "api_server", "title": null, "preview": "hello there", "message_count": 4, "tool_call_count": 1, "input_tokens": 10, "output_tokens": 5, "estimated_cost_usd": 0.0012, "last_active": 1796083534.4},
+        {"id": "tg-123", "source": "telegram", "title": "Taxi receipts", "message_count": 2, "tool_call_count": 0, "input_tokens": 3, "output_tokens": 3, "estimated_cost_usd": 0.0, "last_active": 1796083000.0}
+    ]}))
+    .into_response()
+}
+
+async fn session_messages_p(headers: HeaderMap, Path((_p, id)): Path<(String, String)>) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(json!({"object": "list", "session_id": id, "data": [
+        {"role": "user", "content": "Can you total my taxi receipts?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file"}}]},
+        {"role": "tool", "tool_name": "read_file", "content": "receipt: $40"},
+        {"role": "assistant", "content": "That's $40 in total."}
+    ]}))
+    .into_response()
+}
+
+async fn jobs_p(State(st): State<Arc<MockHermes>>, headers: HeaderMap) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(json!({"jobs": st.jobs.lock().unwrap().clone()})).into_response()
+}
+
+async fn job_delete_p(State(st): State<Arc<MockHermes>>, Path((_p, id)): Path<(String, String)>) -> Response {
+    st.jobs.lock().unwrap().retain(|j| j["id"] != id.as_str());
+    st.job_actions.lock().unwrap().push(format!("delete {id}"));
+    axum::Json(json!({"ok": true})).into_response()
+}
+
+async fn job_action_p(State(st): State<Arc<MockHermes>>, Path((_p, id, action)): Path<(String, String, String)>) -> Response {
+    for j in st.jobs.lock().unwrap().iter_mut().filter(|j| j["id"] == id.as_str()) {
+        match action.as_str() {
+            "pause" => j["enabled"] = json!(false),
+            "resume" => j["enabled"] = json!(true),
+            _ => {}
+        }
+    }
+    st.job_actions.lock().unwrap().push(format!("{action} {id}"));
+    axum::Json(json!({"ok": true})).into_response()
+}
+
+async fn steer_p(State(st): State<Arc<MockHermes>>, headers: HeaderMap, Path((_p, id)): Path<(String, String)>, body: Bytes) -> Response {
+    if !authed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !st.modern.load(std::sync::atomic::Ordering::Relaxed) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let running = st.runs.lock().unwrap().get(&id).is_some_and(|r| r.status == "running");
+    if !running {
+        return (StatusCode::CONFLICT, axum::Json(json!({"error": {"code": "run_not_accepting_steer"}}))).into_response();
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.steers.lock().unwrap().push((id.clone(), v["input"].as_str().unwrap_or("").to_string()));
+    axum::Json(json!({"object": "hermes.run.steer", "run_id": id, "accepted": true})).into_response()
 }
 
 async fn models_default(State(st): State<Arc<MockHermes>>, headers: HeaderMap) -> Response {
@@ -107,6 +219,9 @@ async fn models(st: Arc<MockHermes>, headers: HeaderMap, p: String) -> Response 
     }
     if !served(&st, &p) {
         return (StatusCode::NOT_FOUND, axum::Json(json!({"error": "Unknown or unconfigured profile"}))).into_response();
+    }
+    if !profile_key_ok(&st, &p) {
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": {"message": "Invalid API key"}}))).into_response();
     }
     let id = if p == "default" { "hermes-agent".to_string() } else { p };
     axum::Json(json!({"object": "list", "data": [{"id": id}]})).into_response()
@@ -222,6 +337,14 @@ async fn start_run(st: Arc<MockHermes>, headers: HeaderMap, p: String, body: Byt
                     send(json!({"event": "run.cancelled"}));
                 }
             }
+        } else if let Some(t) = input.strip_prefix("THINK: ") {
+            send(json!({"event": "reasoning.available", "text": "The user wants a total. I'll add the receipts up carefully."}));
+            // Hermes 0.21 also relays a preview of the visible answer as "reasoning".
+            send(json!({"event": "reasoning.available", "text": t}));
+            send(json!({"event": "subagent.start", "summary": "check the receipts folder"}));
+            send(json!({"event": "subagent.complete", "summary": "found 2 receipts"}));
+            finish("completed", t);
+            send(json!({"event": "run.completed", "output": t}));
         } else if input.starts_with("FAIL") {
             finish("failed", "");
             send(json!({"event": "run.failed", "error": "model exploded"}));
@@ -351,6 +474,12 @@ pub async fn start_mock_hermes(home: Option<PathBuf>, require_profile_keys: bool
         approvals: Mutex::new(vec![]),
         stops: Mutex::new(vec![]),
         require_profile_keys,
+        modern: Default::default(),
+        steers: Mutex::new(vec![]),
+        jobs: Mutex::new(vec![
+            json!({"id": "j1", "name": "Morning inbox", "prompt": "Check the inbox", "schedule_display": "every day at 08:00", "enabled": true, "next_run_at": "2026-12-01T08:00:00", "last_status": "ok"}),
+        ]),
+        job_actions: Mutex::new(vec![]),
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -367,6 +496,14 @@ pub async fn start_mock_hermes(home: Option<PathBuf>, require_profile_keys: bool
         .route("/p/{p}/v1/runs/{id}/approval", post(approval_p))
         .route("/v1/runs/{id}/stop", post(stop_default))
         .route("/p/{p}/v1/runs/{id}/stop", post(stop_p))
+        .route("/p/{p}/v1/runs/{id}/steer", post(steer_p))
+        .route("/p/{p}/v1/toolsets", get(toolsets_p))
+        .route("/p/{p}/v1/skills", get(skills_p))
+        .route("/p/{p}/api/sessions", get(sessions_p))
+        .route("/p/{p}/api/jobs", get(jobs_p))
+        .route("/p/{p}/api/jobs/{id}", axum::routing::delete(job_delete_p))
+        .route("/p/{p}/api/jobs/{id}/{action}", post(job_action_p))
+        .route("/p/{p}/api/sessions/{id}/messages", get(session_messages_p))
         .with_state(st.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

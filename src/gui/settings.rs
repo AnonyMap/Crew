@@ -192,6 +192,14 @@ impl CrewApp {
         if let Some(t) = self.engine.bridge_seen() {
             ui.label(RichText::new(format!("Team tools: Hermes last talked to Crew's bridge {}s ago", t.as_secs())).small().color(p.muted));
         }
+        if state == crate::engine::BackendState::Ready {
+            let generation = if self.engine.hermes_is_modern() {
+                "Hermes 0.21 or newer: steering, connections and channels apply without a restart"
+            } else {
+                "Hermes 0.19/0.20: new connections and channels need a gateway restart; no steering"
+            };
+            ui.label(RichText::new(generation).small().color(p.muted));
+        }
         ui.add_space(6.0);
         let d = &mut self.settings;
         for m in [BackendMode::Container, BackendMode::LocalProcess, BackendMode::Existing] {
