@@ -224,8 +224,11 @@ async fn bridge_tools_routines_facts_attention_and_new_bots() {
     say(r#"BRIDGE: remember_shared_fact {"fact": "password is hunter2"}"#);
     eventually(10, "secret refused", || texts(e, chat.id).iter().any(|t| t.contains("secrets don't go in shared facts"))).await;
     say(r#"BRIDGE: create_bot {"name": "Scout", "label": "Research", "job": "Market research."}"#);
-    eventually(10, "new bot", || e.store().find_bot("scout").unwrap().is_some()).await;
-    assert!(s.dir.path().join("hermes/profiles/scout/SOUL.md").is_file());
+    // The bot row appears a moment before its Hermes profile is written.
+    eventually(10, "new bot with its profile", || {
+        e.store().find_bot("scout").unwrap().is_some() && s.dir.path().join("hermes/profiles/scout/SOUL.md").is_file()
+    })
+    .await;
     say(r#"BRIDGE: notify_user {"message": "Need your OK on the budget"}"#);
     eventually(10, "attention", || {
         e.status_line(&e.store().bot(chief.id).unwrap()) == "Needs attention"
