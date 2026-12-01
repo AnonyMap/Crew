@@ -116,6 +116,10 @@ pub struct CrewApp {
     pub org_drag: Option<BotId>,
 }
 
+pub const TEXT_MIN: f32 = 0.8;
+pub const TEXT_MAX: f32 = 2.0;
+pub const TEXT_STEP: f32 = 0.1;
+
 pub(crate) fn a11y_label(r: &egui::Response, label: &str) {
     r.ctx.accesskit_node_builder(r.id, |n| n.set_label(label));
 }
@@ -324,7 +328,38 @@ impl CrewApp {
         self.toasts.retain(|(_, t)| t.elapsed() < Duration::from_secs(6));
     }
 
+    /// Change the text size by `delta` (None = back to 100%), saved like the Settings slider.
+    pub fn bump_text_size(&mut self, delta: Option<f32>) {
+        let cur = self.config().ui.scale;
+        let next = match delta {
+            Some(d) => ((cur + d) * 20.0).round() / 20.0,
+            None => 1.0,
+        }
+        .clamp(TEXT_MIN, TEXT_MAX);
+        if (next - cur).abs() > f32::EPSILON {
+            let _ = self.engine.update_config(|c| c.ui.scale = next);
+            // Keep an open Settings page in step, so saving it doesn't undo this.
+            self.settings.cfg.ui.scale = next;
+        }
+        self.toasts.retain(|(t, _)| !t.starts_with("Text size"));
+        self.toast(format!("Text size {:.0}%  ·  Ctrl+= / Ctrl+- / Ctrl+0", next * 100.0));
+    }
+
     fn shortcuts(&mut self, ui: &mut Ui) {
+        // Text size: Ctrl+= or Ctrl++ larger, Ctrl+- smaller, Ctrl+0 reset (also on the keypad).
+        let (bigger, smaller, reset) = ui.input_mut(|i| {
+            let any = |i: &mut egui::InputState, keys: &[Key]| {
+                keys.iter().any(|k| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, *k)))
+            };
+            (any(i, &[Key::Equals, Key::Plus]), any(i, &[Key::Minus]), any(i, &[Key::Num0]))
+        });
+        if bigger {
+            self.bump_text_size(Some(TEXT_STEP));
+        } else if smaller {
+            self.bump_text_size(Some(-TEXT_STEP));
+        } else if reset {
+            self.bump_text_size(None);
+        }
         let (palette, new_group, new_bot, settings, sidebar, esc, details) = ui.input_mut(|i| {
             (
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K)),

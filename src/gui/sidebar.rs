@@ -101,7 +101,7 @@ impl CrewApp {
         let bots = self.bots.clone();
         let groups = self.groups.clone();
         let mut actions: Vec<(i64, bool, RowAction)> = vec![];
-        let footer_h = 40.0;
+        let footer_h = 70.0;
         egui::ScrollArea::vertical().id_salt("roster").auto_shrink(false).max_height(ui.available_height() - footer_h).show(ui, |ui| {
             let visible: Vec<&Bot> = bots.iter().filter(|b| !b.hidden).collect();
             if visible.is_empty() && groups.is_empty() {
@@ -228,6 +228,16 @@ impl CrewApp {
                 if ui.button("Team tools").on_hover_text("Skills, rules and the Hermes connection").clicked() {
                     self.settings = super::settings::SettingsDraft::from(&self.config());
                     self.view = View::Settings(super::Tab::AutoReview);
+                }
+            });
+            // Text size, on its own row so it never collides with the buttons at large sizes.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Text {:.0}%", self.config().ui.scale * 100.0)).small().color(p.muted));
+                if ui.small_button("A-").on_hover_text("Smaller text (Ctrl+-); Ctrl+0 resets").clicked() {
+                    self.bump_text_size(Some(-super::TEXT_STEP));
+                }
+                if ui.small_button("A+").on_hover_text("Larger text (Ctrl+=)").clicked() {
+                    self.bump_text_size(Some(super::TEXT_STEP));
                 }
             });
         });

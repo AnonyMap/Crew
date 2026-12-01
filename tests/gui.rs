@@ -541,3 +541,43 @@ fn steer_button_adds_to_the_running_task() {
     wait(&mut h, "steered", |a| a.messages.iter().any(|m| m.text == "use the staging DB" && m.meta["steer"] == true));
     assert_eq!(w.mock.state.steers.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn quick_text_resizing() {
+    let (w, app) = world(true);
+    let mut h = harness(app);
+    h.run_steps(2);
+    let scale = |w: &World| w.engine.config().ui.scale;
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Equals);
+    h.run_steps(2);
+    assert!((scale(&w) - 1.1).abs() < 0.001, "{}", scale(&w));
+    assert!((h.ctx.zoom_factor() - 1.1).abs() < 0.001, "the UI zooms right away");
+    h.get_by_label_contains("Text size 110%");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+    h.run_steps(2);
+    assert!((scale(&w) - 0.9).abs() < 0.001);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    h.run_steps(2);
+    assert!((scale(&w) - 1.0).abs() < 0.001);
+    // The sidebar buttons, and the limits.
+    for _ in 0..15 {
+        h.get_by_label("A+").click();
+        h.run_steps(1);
+    }
+    assert!((scale(&w) - 2.0).abs() < 0.001, "capped at 200%");
+    h.get_by_label("A-").click();
+    h.run_steps(2);
+    assert!((scale(&w) - 1.9).abs() < 0.001);
+    // Saving Settings afterwards keeps the new size.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(2);
+    assert!((scale(&w) - 1.8).abs() < 0.001, "{}", scale(&w));
+    // It's saved to disk.
+    let saved = crew::config::Config::load(&w.engine.inner.paths.config_file()).unwrap();
+    assert!((saved.ui.scale - 1.8).abs() < 0.001);
+}

@@ -131,7 +131,8 @@ impl CrewApp {
         });
         ui.horizontal(|ui| {
             ui.label("Text size");
-            ui.add(egui::Slider::new(&mut d.cfg.ui.scale, 0.8..=2.0).step_by(0.05));
+            ui.add(egui::Slider::new(&mut d.cfg.ui.scale, super::TEXT_MIN..=super::TEXT_MAX).step_by(0.05));
+            ui.label(RichText::new("Ctrl+= / Ctrl+- / Ctrl+0 anywhere").small().color(p.muted));
         });
         ui.checkbox(&mut d.cfg.ui.animate, "Animate bots")
             .on_hover_text("Bots breathe, blink, bounce while they work and celebrate when they finish. Off: still pictures (less CPU).");

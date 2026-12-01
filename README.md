@@ -8,9 +8,9 @@ Bots hand work along the chain of command, escalate what's above them, talk in g
 on a schedule or a webhook, and come back to you only for approvals and judgment calls.
 
 ```bash
-chmod +x Crew-0.3.0-x86_64.AppImage
-./Crew-0.3.0-x86_64.AppImage                        # desktop app (first run walks you through setup)
-./Crew-0.3.0-x86_64.AppImage send chief "Plan my week"   # terminal
+chmod +x Crew-0.3.1-x86_64.AppImage
+./Crew-0.3.1-x86_64.AppImage                        # desktop app (first run walks you through setup)
+./Crew-0.3.1-x86_64.AppImage send chief "Plan my week"   # terminal
 ```
 
 Needs glibc 2.31+ (Ubuntu 20.04, Debian 11, Fedora 32 and later). Without FUSE, run it with
@@ -76,7 +76,8 @@ Hermes is normally one agent you talk to. Grok Bot is a *team*. Crew gets there 
 * **Details pane**: profile, job, routines with webhook URL/header, Library (recent files in the shared
   workspace, links the bot sent), Memory (Hermes memory + shared facts), Handoffs.
 * **Search** (Ctrl+K) over bots, chats, messages, settings and actions. Shortcuts: Ctrl+N new bot,
-  Ctrl+Shift+N new group, Ctrl+, settings, Ctrl+B sidebar, Ctrl+. details.
+  Ctrl+Shift+N new group, Ctrl+, settings, Ctrl+B sidebar, Ctrl+. details, Ctrl+= / Ctrl+- / Ctrl+0 text
+  size (also A-/A+ in the sidebar footer; saved).
 * **Backends**: Hermes in a container (official `nousresearch/hermes-agent` image, host or bridge
   networking, your UID mapped onto the volume, recreated when settings change), a local `hermes` install
   started detached with Crew's own HERMES_HOME, or an existing gateway (with its HERMES_HOME for per-bot
