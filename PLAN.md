@@ -168,8 +168,10 @@ drag-to-reassign, chain refusal and escalation typed into the window.
   `crew serve`) runs. Missed runs execute once on the next start.
 * **R4 Existing gateways**: Crew writes `mcp_servers.crew` into that gateway's root config and asks for a
   restart; without a HERMES_HOME all bots share the default profile and its memory.
-* **R5 Official image specifics** (UID mapping, config migrations on boot) are handled per the docs but
-  were not exercised against the real image here.
+* **R5 Official image specifics**: now exercised in the Release workflow against
+  `nousresearch/hermes-agent:latest` (Hermes 0.23.5). Its entrypoint migrates the config and generates its
+  own `API_SERVER_KEY` in the home's `.env`, which overrides the key Crew put in config.yaml; Crew now adopts
+  that key on the first 401. Smoke: 20/20 with the official image.
 
 ## 6. Cute bots and the hierarchy (v0.2.0)
 
@@ -221,6 +223,17 @@ successor; profile routes on 0.21 401'd for anything but a turn (now probed at c
 Library walked the workspace and ran a regex 30×/s and the sidebar queried SQLite per row per frame
 (cached); animation kept 30 fps while unfocused (now 25 fps focused, 4 fps otherwise); the check-in's team
 state quoted the Chief's own previous check-in; composer buttons shifted under the pointer when a run ended.
+
+## 6c. Repository and releases
+
+Code: https://github.com/AnonyMap/Crew (main). CI runs fmt, clippy and the tests on Linux (with a real
+Hermes 0.19, Python 3.13) and macOS. The Release workflow (tags `v*`, or by hand) builds the glibc-2.31
+AppImage and smoke-tests it (real Hermes, official container image, GUI under Xvfb), and builds a universal
+macOS app (`lipo` of aarch64 + x86_64) as .dmg and .zip, runs the test suite there and checks the packaged
+binary; both attach to the GitHub release. macOS builds are ad-hoc signed unless Developer ID secrets are
+set (then hardened runtime + notarization). macOS fixes that came with it: no /proc (process liveness via
+signal 0), no $DISPLAY, notifications via osascript, system fonts, bridge networking by default under
+Docker Desktop, and a full PATH for dock-launched apps and the Hermes they start.
 
 ## 7. Milestones
 
