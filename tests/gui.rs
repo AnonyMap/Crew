@@ -581,3 +581,26 @@ fn quick_text_resizing() {
     let saved = crew::config::Config::load(&w.engine.inner.paths.config_file()).unwrap();
     assert!((saved.ui.scale - 1.8).abs() < 0.001);
 }
+
+#[test]
+fn poking_a_character_squishes_it() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Patch".into(), ..Default::default() }).unwrap();
+    let mut h = harness(app);
+    h.run_steps(3);
+    let seed = crew::gui::avatar::seed_of(&b.avatar);
+    assert!(h.state().images.last_poke(seed).is_none());
+    // Click the avatar at the left of the sidebar row.
+    let row = h.get_by_label("Patch").rect();
+    let at = egui::pos2(row.left() + 24.0, row.center().y);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert!(h.state().images.last_poke(seed).is_some(), "poked");
+    // With animation off, characters hold still and don't react.
+    w.engine.update_config(|c| c.ui.animate = false).unwrap();
+    h.run_steps(2);
+    assert!(!h.state().images.animate);
+}

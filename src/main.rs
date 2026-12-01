@@ -97,6 +97,17 @@ enum Cmd {
         #[arg(default_value_t = 256)]
         size: u32,
     },
+    /// Render an animated GIF of characters in each state (for docs and visual checks).
+    #[command(hide = true)]
+    RenderDemo {
+        path: std::path::PathBuf,
+        /// Seconds of animation.
+        #[arg(long, default_value_t = 6.0)]
+        seconds: f32,
+        /// Pixels per character.
+        #[arg(long, default_value_t = 120)]
+        size: u32,
+    },
     /// List a bot's routines, or run one now.
     Routines {
         bot: String,
@@ -304,6 +315,46 @@ fn real_main() -> Result<()> {
             };
             let px = crew::avatar::rasterize(&a, size);
             image::save_buffer(&path, &px, size, size, image::ColorType::Rgba8)?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        Cmd::RenderDemo { path, seconds, size } => {
+            use crew::avatar::{Avatar, Shape};
+            use crew::character::{Live, PetState, frame_live, rasterize, seed_for};
+            // A row of characters, each with its own personality and state; one gets poked.
+            let cast: [(&str, Shape, u32, PetState); 6] = [
+                ("Chief", Shape::Hexagon, 0x9ab8ff, PetState::Idle),
+                ("Ledger", Shape::Star, 0xa6e87a, PetState::Run),
+                ("Scout", Shape::Cloud, 0xe8e8e8, PetState::Review),
+                ("Pixel", Shape::Shield, 0xff8fb8, PetState::Jump),
+                ("Ops", Shape::Diamond, 0xffc857, PetState::Waiting),
+                ("Quill", Shape::Triangle, 0x5ec8f0, PetState::Wave),
+            ];
+            let fps = 25.0;
+            let n = (seconds * fps) as u32;
+            let (w, h) = (size * cast.len() as u32, size);
+            let file = std::fs::File::create(&path)?;
+            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+            for i in 0..n {
+                let t = i as f32 / fps;
+                let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([24, 26, 31, 255]));
+                for (k, (name, shape, color, state)) in cast.iter().enumerate() {
+                    let a = Avatar { shape: *shape, color: *color, face: true, image: None, pet: None, hermes_pet: false };
+                    let seed = seed_for(name);
+                    // The Chief gets poked every 2.5 s and follows an imaginary pointer.
+                    let live = if k == 0 {
+                        Live { poke: Some(t % 2.5), look_at: Some(((t * 1.3).sin() * 2.0, 0.3)), ..Default::default() }
+                    } else {
+                        Live::default()
+                    };
+                    let px = rasterize(&frame_live(&a, *state, t + k as f32 * 0.37, seed, &live), size, size);
+                    let tile = image::RgbaImage::from_raw(size, size, px).context("tile")?;
+                    image::imageops::overlay(&mut img, &tile, (k as u32 * size) as i64, 0);
+                }
+                let delay = image::Delay::from_numer_denom_ms(1000, fps as u32);
+                enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
+            }
             println!("wrote {}", path.display());
             Ok(())
         }

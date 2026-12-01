@@ -83,6 +83,8 @@ impl CrewApp {
             return;
         }
         let pos = layout(&bots);
+        // The bot being carried dangles.
+        self.images.held = self.org_drag.and_then(|d| bots.iter().find(|b| b.id == d)).map(|b| avatar::seed_of(&b.avatar));
         let max = pos.values().fold(vec2(0.0, 0.0), |m, q| vec2(m.x.max(q.x + NODE_W / 2.0), m.y.max(q.y + NODE_H / 2.0)));
         let dir = self.paths.avatars();
         let mut action = None;
@@ -182,7 +184,8 @@ impl CrewApp {
                 let child = ui.new_child(
                     egui::UiBuilder::new().layer_id(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("org-drag"))).max_rect(r),
                 );
-                avatar::paint_state(&child, r, &b.avatar, crate::character::PetState::Jump, &mut self.images, &dir);
+                let st = self.pet_state(b.id);
+                avatar::paint_state(&child, r, &b.avatar, st, &mut self.images, &dir);
             }
             if released
                 && let Some(d) = self.org_drag.take()

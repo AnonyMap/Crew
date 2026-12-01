@@ -423,6 +423,7 @@ impl CrewApp {
         self.refresh_pet_states(rev != self.last_rev_pets);
         self.last_rev_pets = rev;
         self.images.animate = cfg.ui.animate;
+        self.images.held = None; // the org chart sets it while carrying a bot
         if self.images.pets_dir.as_os_str().is_empty() {
             self.images.pets_dir = self.paths.pets();
         }

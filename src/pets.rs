@@ -178,7 +178,8 @@ pub fn render_sheet(a: &Avatar, seed: u32, frame_w: u32, frame_h: u32) -> image:
         for col in 0..cols {
             // Six frames span one loop of the character's own animation; the spare columns repeat.
             let f = col % FRAMES_PER_STATE;
-            let t = f as f32 / FRAMES_PER_STATE as f32 * state.period() + if state == PetState::Idle { 10.0 } else { 0.0 };
+            let t =
+                f as f32 / FRAMES_PER_STATE as f32 * character::loop_period(state, seed) + if state == PetState::Idle { 10.0 } else { 0.0 };
             let mut prims = character::frame(a, state, t, seed);
             if mirror {
                 for p in &mut prims {

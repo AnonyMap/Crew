@@ -14,10 +14,28 @@ use crate::avatar::Avatar;
 use crate::character::{self, PetState, Prim, Rgba};
 use crate::pets;
 
+/// What one on-screen character remembers between frames: its state and when it started, the
+/// state it's blending from, when it was last poked, and how hovered it is.
+#[derive(Debug, Clone)]
+struct AnimMem {
+    state: PetState,
+    since: f64,
+    prev: Option<(PetState, f64, f64)>,
+    poke_at: Option<f64>,
+    hover: f32,
+    seen: f64,
+}
+
+/// How long a state change takes to blend (seconds).
+const BLEND: f64 = 0.28;
+
 #[derive(Default)]
 pub struct AvatarImages {
     cache: HashMap<String, Option<TextureHandle>>,
     pets: HashMap<String, Option<(TextureHandle, u32, u32)>>,
+    mem: HashMap<(u32, i32, i32), AnimMem>,
+    /// Characters being carried (org chart drag) dangle.
+    pub held: Option<u32>,
     /// Animate characters (Settings → Appearance).
     pub animate: bool,
     /// Where imported Hermes pets live.
@@ -53,13 +71,66 @@ impl AvatarImages {
             .clone()
     }
 
+    /// When a character of this seed was last poked (ui time), if ever.
+    pub fn last_poke(&self, seed: u32) -> Option<f64> {
+        self.mem.iter().filter(|(k, _)| k.0 == seed).filter_map(|(_, m)| m.poke_at).reduce(f64::max)
+    }
+
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
         self.pets.remove(name);
     }
 
-    fn time(&self, ui: &Ui) -> f32 {
-        if self.animate { ui.input(|i| i.time) as f32 } else { 0.0 }
+    /// Time into the current state and the live reactions for the character drawn in `rect`.
+    /// Characters are told apart by seed, size and column, so the same bot in the sidebar and in
+    /// the header each keep their own bounce.
+    fn live(&mut self, ui: &Ui, rect: Rect, seed: u32, state: PetState) -> (f32, character::Live) {
+        if !self.animate {
+            return (0.0, character::Live::default());
+        }
+        let now = ui.input(|i| i.time);
+        let key = (seed, rect.width().round() as i32, (rect.center().x / 6.0).round() as i32);
+        let m = self.mem.entry(key).or_insert(AnimMem { state, since: now, prev: None, poke_at: None, hover: 0.0, seen: now });
+        if m.state != state {
+            m.prev = Some((m.state, m.since, now));
+            m.state = state;
+            m.since = now;
+        }
+        m.seen = now;
+        let (pointer, pressed, dt) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.stable_dt.min(0.1)));
+        let inside = pointer.is_some_and(|p| rect.contains(p));
+        if pressed && inside {
+            m.poke_at = Some(now);
+        }
+        let target = if inside { 1.0 } else { 0.0 };
+        m.hover += (target - m.hover) * (dt * 10.0).min(1.0);
+        let r = rect.width().min(rect.height()) / 2.0;
+        // Look at the pointer when it's near (a few body-widths away).
+        let look_at =
+            pointer.filter(|p| rect.expand(r * 5.0).contains(*p)).map(|p| ((p.x - rect.center().x) / r, (p.y - rect.center().y) / r));
+        let mut live = character::Live {
+            poke: m.poke_at.map(|p| (now - p) as f32).filter(|t| *t < 3.0),
+            boing: m.prev.map(|(_, _, at)| (now - at) as f32).filter(|t| *t < 2.0),
+            look_at,
+            hover: m.hover,
+            from: m.prev.and_then(|(st, since, at)| {
+                let mix = ((now - at) / BLEND) as f32;
+                (mix < 1.0).then_some((st, (now - since) as f32, mix))
+            }),
+            held: self.held == Some(seed),
+        };
+        if live.boing.is_none() && live.from.is_none() {
+            m.prev = None;
+        }
+        if live.held {
+            live.look_at = None;
+        }
+        // Forget characters that left the screen a while ago.
+        if self.mem.len() > 400 {
+            self.mem.retain(|_, m| now - m.seen < 30.0);
+        }
+        let since = self.mem.get(&key).map(|m| m.since).unwrap_or(now);
+        ((now - since) as f32, live)
     }
 }
 
@@ -146,8 +217,8 @@ pub fn seed_of(a: &Avatar) -> u32 {
 
 /// Paint `a` in `state` into `rect` (no interaction).
 pub fn paint_state(ui: &Ui, rect: Rect, a: &Avatar, state: PetState, images: &mut AvatarImages, dir: &Path) {
-    let t = images.time(ui);
     let seed = seed_of(a);
+    let (t, live) = images.live(ui, rect, seed, state);
     let painter = ui.painter_at(rect.expand(3.0));
     // A Hermes pet spritesheet.
     if let Some(slug) = &a.pet
@@ -157,7 +228,11 @@ pub fn paint_state(ui: &Ui, rect: Rect, a: &Avatar, state: PetState, images: &mu
         let aspect = pets::FRAME_W as f32 / pets::FRAME_H as f32;
         let h = rect.height();
         let size = if rect.width() / h > aspect { vec2(h * aspect, h) } else { vec2(rect.width(), rect.width() / aspect) };
-        let r = Rect::from_center_size(rect.center(), size);
+        // Pokes, boings and dangling squish the sprite too (anchored at its feet).
+        let po = character::pose_live(state, t, seed, &character::Live { look_at: None, from: None, ..live });
+        let squish = vec2(po.sx.min(1.15) / 1.0, po.sy.min(1.15));
+        let size = vec2(size.x * squish.x, size.y * squish.y).min(rect.size());
+        let r = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
         painter.image(tex.id(), r, Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)), Color32::WHITE);
         return;
     }
@@ -165,10 +240,11 @@ pub fn paint_state(ui: &Ui, rect: Rect, a: &Avatar, state: PetState, images: &mu
     if let Some(name) = &a.image
         && let Some(tex) = images.get(ui.ctx(), dir, name)
     {
-        let po = character::pose(state, t, seed);
+        let po = character::pose_live(state, t, seed, &live);
         let r0 = rect.width().min(rect.height()) / 2.0;
-        let size = vec2(rect.width() * po.sx, rect.height() * po.sy) * 0.94;
-        let center = rect.center() + vec2(0.0, (rect.height() - size.y) / 2.0 - po.lift * r0 * 0.9);
+        // Squash anchored at the bottom, like the characters.
+        let size = vec2(rect.width() * po.sx * (1.0 + po.bulge * 0.5), rect.height() * po.sy) * 0.94;
+        let center = rect.center() + vec2(po.lean * r0 * 0.6, (rect.height() * 0.97 - size.y) / 2.0 - po.lift * r0 * 0.9);
         let img_rect = Rect::from_center_size(center, size);
         let tint = match state {
             PetState::Sleep => Color32::from_gray(150),
@@ -178,7 +254,7 @@ pub fn paint_state(ui: &Ui, rect: Rect, a: &Avatar, state: PetState, images: &mu
         egui::Image::new(&tex).corner_radius(size.x.min(size.y) / 2.0).tint(tint).paint_at(ui, img_rect);
         return;
     }
-    paint_prims(&painter, rect, &character::frame(a, state, t, seed));
+    paint_prims(&painter, rect, &character::frame_live(a, state, t, seed, &live));
 }
 
 /// Paint `a` idling (message avatars, pickers).

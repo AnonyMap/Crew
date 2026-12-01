@@ -8,9 +8,9 @@ Bots hand work along the chain of command, escalate what's above them, talk in g
 on a schedule or a webhook, and come back to you only for approvals and judgment calls.
 
 ```bash
-chmod +x Crew-0.3.1-x86_64.AppImage
-./Crew-0.3.1-x86_64.AppImage                        # desktop app (first run walks you through setup)
-./Crew-0.3.1-x86_64.AppImage send chief "Plan my week"   # terminal
+chmod +x Crew-0.3.2-x86_64.AppImage
+./Crew-0.3.2-x86_64.AppImage                        # desktop app (first run walks you through setup)
+./Crew-0.3.2-x86_64.AppImage send chief "Plan my week"   # terminal
 ```
 
 **Linux:** needs glibc 2.31+ (Ubuntu 20.04, Debian 11, Fedora 32 and later). Without FUSE, run it with
@@ -48,10 +48,17 @@ Hermes is normally one agent you talk to. Grok Bot is a *team*. Crew gets there 
   sections; an **Org chart** view with every bot animated, click to open, drag a bot onto its new manager,
   right-click for its role. Role and Reports-to in the details pane and the New bot dialog; making a bot
   Chief of Staff makes it the primary bot and the old Chief a Lead. Chain of command can be switched off.
-* **Animated characters**: every bot breathes and blinks; bounces while running a tool, tilts while thinking,
-  wiggles with a "!" while waiting on your approval, waves when it finishes, jumps after a handoff, droops
-  when a run fails and sleeps while Hermes is down. Preview each animation in the Picture dialog; turn
+* **Animated characters**, squishy and bouncy: bodies are jelly (squash and stretch anchored at the base,
+  a spreading bottom, wobbles that ring after every landing), jumps have a crouch before and a jiggle after,
+  and state changes blend with a little boing. Each bot has a personality from its seed: how bouncy and
+  jiggly it is, its pace, its eyes and resting mouth (smile, `:3` or "o"), and two favourite idle quirks
+  (a hop, a wiggle, looking around, a big stretch and yawn, or a wet-dog shake). They watch your pointer,
+  perk up when you hover, squish with `> <` eyes when you click them, and dangle when you drag them in the
+  org chart. Working bots hop with determined brows and kick up dust; thinkers raise an eyebrow; waiting bots
+  bounce on their toes; celebrations throw confetti. Preview each animation in the Picture dialog; turn
   animation off in Settings. Pictures can be a character, a Hermes (petdex) pet, or an uploaded image.
+
+  ![Crew's characters](docs/characters.gif)
 * **Roster**: primary bot (★), pinned bots, sections, hidden bots, live status lines ("Working · terminal",
   "1 waiting on your approval", unread), right-click menu (rename, pin, move to section, make Chief of
   Staff, reports to, role, hide, mark unread, duplicate, share as template, delete), up to 50 bots and groups.
@@ -124,7 +131,7 @@ demonstration. Grok's illustrated mascots aren't copied; Crew's characters are i
 
 ## Releases
 
-Push a tag (`git tag v0.3.1 && git push origin v0.3.1`) and the Release workflow builds the Linux AppImage
+Push a tag (`git tag v0.3.2 && git push origin v0.3.2`) and the Release workflow builds the Linux AppImage
 and the universal macOS disk image and zip, tests them, and attaches them to a GitHub release. For signed
 and notarized macOS builds add these repository secrets: `MACOS_CERTIFICATE` (base64 .p12 of a Developer ID
 Application certificate), `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` (e.g. `Developer ID
