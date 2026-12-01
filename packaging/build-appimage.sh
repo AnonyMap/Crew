@@ -36,5 +36,8 @@ TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 mkdir -p "$OUT"
 TARGET="$OUT/Crew-$VERSION-x86_64.AppImage"
 # appimagetool is itself an AppImage: extract-and-run works without FUSE (containers, CI).
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$TARGET"
+# APPIMAGE_RUNTIME: a pre-downloaded type2 runtime (otherwise appimagetool fetches it itself).
+RUNTIME_ARGS=()
+[[ -n "${APPIMAGE_RUNTIME:-}" ]] && RUNTIME_ARGS=(--runtime-file "$APPIMAGE_RUNTIME")
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "${RUNTIME_ARGS[@]}" "$APPDIR" "$TARGET"
 echo "built $TARGET"

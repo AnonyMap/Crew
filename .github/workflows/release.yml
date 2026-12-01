@@ -32,9 +32,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y xvfb imagemagick binutils \
             libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
           pip install python-xlib
-          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 5 --retry-all-errors -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 5 --retry-all-errors -o runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
           chmod +x appimagetool
           echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_RUNTIME=$PWD/runtime-x86_64" >> "$GITHUB_ENV"
           python3 -m venv /tmp/hermes && /tmp/hermes/bin/pip install -q "hermes-agent[messaging,cron,mcp]==0.19.0"
       - name: Build (glibc 2.31 floor)
         run: packaging/build-appimage.sh
