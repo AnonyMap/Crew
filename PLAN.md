@@ -105,6 +105,13 @@ src/
 
 ## 4. Tests
 
+**v0.3.0**: **98 automated** (57 unit, 24 engine, 15 GUI, plus small suites) and the end-to-end tests
+against **real Hermes 0.19 and 0.21.5**, which now also check per-bot toolsets reaching the model, a bot's
+own MCP server connecting (restart on 0.19, hot on 0.21) for that bot only, a Telegram channel not upsetting
+the gateway, steering a running tool call (0.21), and reading sessions, transcripts and cron jobs. Container
+test passes. AppImage smoke: 20/20 (0.19 + container) and 18/18 (0.21.5). GUI QA under Xvfb on 0.21: Tools
+tab, session transcript, Steer from the composer.
+
 **v0.2.0** (hierarchy, animated bots, Hermes 0.21): **87 automated** — 54 unit (roles and the reporting
 tree, chain-of-command policy, loops, migrations of 0.1 databases, character states and poses, spritesheet
 layout/export/import, Podman args, Hermes 0.21 profile settings), 19 engine integration (chain refusals,
