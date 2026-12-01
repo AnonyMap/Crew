@@ -119,7 +119,10 @@ Found and fixed by those runs: Hermes 0.21 defers MCP tools behind `tool_search`
 bot profiles unless the user set it), discovers a new profile's MCP servers only when it starts serving it
 (Crew sends the gateway's `rescan-profiles` control verb and holds that bot's first turn until it's
 served), allows one multiplexing gateway per OS user (Crew's managed gateway gets its own
-`HERMES_GATEWAY_LOCK_DIR`), and sends an extra title-generation request per new session.
+`HERMES_GATEWAY_LOCK_DIR`), and sends an extra title-generation request per new session. The packaged
+AppImage passes the smoke test 20/20 with Hermes 0.19 + the container backend and 18/18 with Hermes
+0.21.5 (container step skipped). Visual QA under Xvfb with real Hermes: animated sidebar/org chart/chat,
+drag-to-reassign, chain refusal and escalation typed into the window.
 
 **v0.1.0:**
 
