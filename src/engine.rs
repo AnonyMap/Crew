@@ -513,7 +513,41 @@ impl Engine {
                 }
             }
         }
-        let caps = self.client().capabilities().await.context("reading Hermes capabilities (is the API key right?)")?;
+        let caps = match self.client().capabilities().await {
+            Err(e) if cfg.backend.is_managed() && matches!(e.downcast_ref::<HermesError>(), Some(HermesError::Unauthorized)) => {
+                // The official image's entrypoint generates its own API_SERVER_KEY (in the home's
+                // .env), which wins over the key in config.yaml. Adopt it.
+                let env = std::fs::read_to_string(paths.managed_hermes_home().join(".env")).unwrap_or_default();
+                let generated = env
+                    .lines()
+                    .rev()
+                    .find_map(|l| l.trim().strip_prefix("API_SERVER_KEY=").map(|v| v.trim().trim_matches('"').to_string()))
+                    .filter(|k| k.len() >= 16 && *k != cfg.hermes_key);
+                let Some(key) = generated else { return Err(e).context("reading Hermes capabilities (is the API key right?)") };
+                self.update_config(|c| c.hermes_key = key.clone())?;
+                let cfg2 = self.config();
+                let burl = cfg2.bridge_url_for_hermes();
+                let home = HomeWriter::new(paths.managed_hermes_home());
+                let ws = self.workspace_for_hermes();
+                let (host, port) = match cfg2.backend {
+                    BackendMode::Container if cfg2.container.network == crate::config::NetworkMode::Bridge => {
+                        ("0.0.0.0", cfg2.container.port)
+                    }
+                    BackendMode::Container => ("127.0.0.1", cfg2.container.port),
+                    _ => ("127.0.0.1", cfg2.local.port),
+                };
+                home.write_gateway(&GatewaySpec {
+                    api_key: &cfg2.hermes_key,
+                    host,
+                    port,
+                    provider: cfg2.provider.is_set().then_some(&cfg2.provider),
+                    workspace: ws.as_deref(),
+                    bridge: Some((&burl, &cfg2.bridge_token)),
+                })?;
+                self.client().capabilities().await.context("reading Hermes capabilities with the gateway's own key")?
+            }
+            r => r.context("reading Hermes capabilities (is the API key right?)")?,
+        };
         *self.inner.caps.lock().unwrap() = caps.clone();
         // Newer Hermes wants an API key in each profile; find out now rather than on the first
         // turn (the Tools and Library tabs ask profile routes too).

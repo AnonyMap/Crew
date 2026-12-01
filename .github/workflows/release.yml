@@ -29,7 +29,8 @@ jobs:
         run: |
           pip install ziglang
           cargo install cargo-zigbuild --locked
-          sudo apt-get update && sudo apt-get install -y xvfb imagemagick binutils
+          sudo apt-get update && sudo apt-get install -y xvfb imagemagick binutils \
+            libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
           pip install python-xlib
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
@@ -42,6 +43,7 @@ jobs:
         # outside this repo's control.
         continue-on-error: true
         env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
           SMOKE_HERMES: /tmp/hermes/bin/hermes
           SMOKE_IMAGE: nousresearch/hermes-agent:latest
         run: packaging/smoke.sh dist/Crew-*-x86_64.AppImage smoke-artifacts

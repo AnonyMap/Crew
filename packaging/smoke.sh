@@ -68,7 +68,12 @@ if [[ -n "${SMOKE_HERMES:-}" && -x "${SMOKE_HERMES:-}" ]]; then
         sleep 1
         DISPLAY=":$DNUM" "$APP" >"$ART/gui.log" 2>&1 & GPID=$!
         sleep 8
-        if kill -0 $GPID 2>/dev/null; then ok "GUI starts under Xvfb"; else bad "GUI starts: $(tail -5 "$ART/gui.log")"; fi
+        if kill -0 $GPID 2>/dev/null; then
+            ok "GUI starts under Xvfb"
+        else
+            wait $GPID; CODE=$?
+            bad "GUI starts (exit $CODE): $(tail -15 "$ART/gui.log")"
+        fi
         DISPLAY=":$DNUM" import -window root "$ART/gui-start.png" 2>/dev/null
         DISPLAY=":$DNUM" python3 "$HERE/xdrive.py" focus Crew click 600 775 sleep 0.3 type "hello from the window" key Return sleep 8
         DISPLAY=":$DNUM" import -window root "$ART/gui-reply.png" 2>/dev/null
