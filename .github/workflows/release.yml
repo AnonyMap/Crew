@@ -29,7 +29,8 @@ jobs:
         run: |
           pip install ziglang
           cargo install cargo-zigbuild --locked
-          sudo apt-get update && sudo apt-get install -y xvfb python3-xlib imagemagick binutils
+          sudo apt-get update && sudo apt-get install -y xvfb imagemagick binutils
+          pip install python-xlib
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
@@ -44,12 +45,12 @@ jobs:
           SMOKE_HERMES: /tmp/hermes/bin/hermes
           SMOKE_IMAGE: nousresearch/hermes-agent:latest
         run: packaging/smoke.sh dist/Crew-*-x86_64.AppImage smoke-artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: crew-linux
           path: |
             dist/*.AppImage
-            smoke-artifacts/*.png
+            smoke-artifacts/
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
@@ -90,7 +91,7 @@ jobs:
           /tmp/crewdmg/Crew.app/Contents/MacOS/crew --version
           CREW_HOME="$RUNNER_TEMP/crew" /tmp/crewdmg/Crew.app/Contents/MacOS/crew doctor
           hdiutil detach /tmp/crewdmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: crew-macos
           path: |

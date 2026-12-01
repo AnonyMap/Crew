@@ -103,7 +103,23 @@ s = re.sub(r'name = "crew-hermes"', 'name = "crew-%s"' % name, s)
 open(p, "w").write(s)
 PY
     OUT=$(timeout 300 "$APP" send chief "hello container" 2>&1)
-    echo "$OUT" | grep -q "Echo: hello container" && ok "DM through containerized Hermes" || bad "container: $OUT"
+    if echo "$OUT" | grep -q "Echo: hello container"; then
+        ok "DM through containerized Hermes"
+    else
+        bad "container: $OUT"
+        # Diagnostics for the image: its environment, Hermes version, the config Crew wrote and
+        # what the container logged.
+        {
+            echo "== image env"; docker image inspect --format '{{json .Config.Env}}' "$SMOKE_IMAGE"
+            echo "== entrypoint"; docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}} user={{.Config.User}}' "$SMOKE_IMAGE"
+            echo "== container env"; docker inspect --format '{{json .Config.Env}}' "crew-smoke-$$" 2>&1
+            echo "== hermes version"; docker exec "crew-smoke-$$" hermes --version 2>&1 | head -3
+            echo "== root config.yaml (keys masked)"; sed -E 's/(key|Authorization|api_key)(: *).*/\1\2***/' "$CREW_HOME/hermes/config.yaml" 2>&1
+            echo "== files in the home"; ls -la "$CREW_HOME/hermes" 2>&1 | head -40
+            echo "== container logs"; docker logs --tail 200 "crew-smoke-$$" 2>&1
+        } > "$ART/container-diagnostics.txt" 2>&1
+        sed -n '1,400p' "$ART/container-diagnostics.txt"
+    fi
     check "container stops" crew hermes down
     docker rm -f "crew-smoke-$$" >/dev/null 2>&1
 else
