@@ -91,9 +91,11 @@ impl BackendMode {
 #[serde(rename_all = "snake_case")]
 pub enum NetworkMode {
     /// `--network host`: the container sees this machine's 127.0.0.1 (local models, the Crew bridge).
-    #[default]
+    /// The default on Linux; Docker Desktop (macOS) runs containers in a VM where it doesn't apply.
+    #[cfg_attr(not(target_os = "macos"), default)]
     Host,
     /// Default bridge network, port published on 127.0.0.1, host reached as host.docker.internal.
+    #[cfg_attr(target_os = "macos", default)]
     Bridge,
 }
 

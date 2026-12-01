@@ -595,6 +595,12 @@ impl eframe::App for CrewApp {
 
 /// Desktop notification through `notify-send`, if the desktop has it.
 pub fn desktop_notify(title: &str, body: &str) {
+    if cfg!(target_os = "macos") {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
+        let _ = std::process::Command::new("osascript").args(["-e", &script]).stdin(std::process::Stdio::null()).spawn();
+        return;
+    }
     if let Some(bin) = crate::hermes::launcher::which("notify-send") {
         let _ = std::process::Command::new(bin).args(["--app-name=Crew", title, body]).stdin(std::process::Stdio::null()).spawn();
     }

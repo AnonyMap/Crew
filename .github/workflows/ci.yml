@@ -31,3 +31,16 @@ jobs:
         env:
           CREW_TEST_HERMES: /tmp/hermes/bin/hermes
         run: cargo test
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests (unit, mock Hermes, headless GUI)
+        run: cargo test

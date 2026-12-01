@@ -39,7 +39,32 @@ pub fn which(bin: &str) -> Option<PathBuf> {
         let p = PathBuf::from(bin);
         return p.is_file().then_some(p);
     }
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(bin)).find(|p| p.is_file()))
+    let from_path = std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(bin)).find(|p| p.is_file()));
+    // Apps started from the dock or a desktop menu get a minimal PATH: also look where Homebrew,
+    // Docker Desktop, pipx/uv and the Hermes installer put things.
+    from_path.or_else(|| extra_bin_dirs().into_iter().map(|d| d.join(bin)).find(|p| p.is_file()))
+}
+
+/// PATH plus the usual install folders, for Hermes started by Crew (its tools need them too).
+pub fn full_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in extra_bin_dirs() {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn extra_bin_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/Contents/Resources/bin", "/snap/bin"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Some(h) = dirs::home_dir() {
+        v.extend([h.join(".local/bin"), h.join(".hermes/bin"), h.join(".cargo/bin"), h.join(".docker/bin")]);
+    }
+    v
 }
 
 pub fn detect_runtime(cs: &ContainerSettings) -> Option<String> {
@@ -121,7 +146,13 @@ pub fn run_args_for(runtime: &str, cs: &ContainerSettings, home: &Path, workspac
 }
 
 async fn output(bin: &str, args: &[&str]) -> Result<(bool, String, String)> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).output().await.with_context(|| format!("running {bin}"))?;
+    let out = Command::new(bin)
+        .args(args)
+        .env("PATH", full_path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("running {bin}"))?;
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -268,9 +299,25 @@ impl LocalLauncher {
         std::fs::read_to_string(self.pid_file()).ok()?.trim().parse().ok()
     }
 
+    #[cfg(target_os = "linux")]
     fn alive(pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
             && std::fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| !s.contains(") Z ")).unwrap_or(true)
+    }
+
+    /// macOS and other Unixes have no /proc: signal 0 asks whether the process exists.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn alive(pid: u32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 performs only the existence and permission check.
+        i32::try_from(pid).is_ok_and(|p| p > 0 && unsafe { kill(p, 0) } == 0)
+    }
+
+    #[cfg(not(unix))]
+    fn alive(_pid: u32) -> bool {
+        false
     }
 
     pub fn state(&self) -> GatewayState {
@@ -295,6 +342,7 @@ impl LocalLauncher {
         let mut cmd = std::process::Command::new(&self.hermes_bin);
         cmd.args(["gateway", "run"])
             .env("HERMES_HOME", &self.home)
+            .env("PATH", full_path())
             // Hermes 0.21+ allows one multiplexing gateway per OS user and refuses to start beside
             // the user's own; Crew's gateway serves a separate home, so it gets its own lock dir.
             .env("HERMES_GATEWAY_LOCK_DIR", self.home.join(".crew-gateway-locks"))

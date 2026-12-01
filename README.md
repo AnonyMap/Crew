@@ -13,8 +13,16 @@ chmod +x Crew-0.3.1-x86_64.AppImage
 ./Crew-0.3.1-x86_64.AppImage send chief "Plan my week"   # terminal
 ```
 
-Needs glibc 2.31+ (Ubuntu 20.04, Debian 11, Fedora 32 and later). Without FUSE, run it with
-`--appimage-extract-and-run`. Hermes runs in Docker/Podman (no install), from a local `hermes` install,
+**Linux:** needs glibc 2.31+ (Ubuntu 20.04, Debian 11, Fedora 32 and later). Without FUSE, run it with
+`--appimage-extract-and-run`.
+
+**macOS** (11 Big Sur or later, Apple silicon and Intel): open `Crew-<version>-macos-universal.dmg` and drag
+Crew to Applications. Release builds are ad-hoc signed unless the repository has a Developer ID set up, so
+the first launch needs right-click › Open (or `xattr -dr com.apple.quarantine /Applications/Crew.app`).
+The terminal commands work from the app bundle: `/Applications/Crew.app/Contents/MacOS/crew send chief "…"`.
+In the container backend Crew uses bridge networking on macOS (Docker Desktop runs containers in a VM).
+
+Downloads are on the [releases page](https://github.com/AnonyMap/Crew/releases). Hermes runs in Docker/Podman (no install), from a local `hermes` install,
 or anywhere you already run it.
 
 ## How it uses Hermes (the unusual part)
@@ -100,10 +108,11 @@ cargo test                                   # unit, mock-Hermes engine, headles
 CREW_TEST_HERMES=$(which hermes) cargo test --test real_hermes   # a real Hermes gateway, end to end
 CREW_TEST_IMAGE=nousresearch/hermes-agent:latest cargo test --test container
 packaging/build-appimage.sh                  # glibc 2.31 floor via cargo-zigbuild
+packaging/build-macos.sh                     # on a Mac: universal Crew.app, .dmg and .zip
 SMOKE_HERMES=$(which hermes) SMOKE_IMAGE=nousresearch/hermes-agent:latest packaging/smoke.sh dist/Crew-*.AppImage
 ```
 
-Data lives in `~/.local/share/crew` (or `CREW_HOME`): `config.toml` (0600), `crew.db`, `hermes/` (the
+Data lives in `~/.local/share/crew` on Linux, `~/Library/Application Support/crew` on macOS (or `CREW_HOME`): `config.toml` (0600), `crew.db`, `hermes/` (the
 managed HERMES_HOME), `workspace/` (the shared computer), `avatars/` and `pets/` (imported Hermes pets).
 
 ## Not yet
@@ -112,3 +121,12 @@ Grok Bot's hosted pieces have no Hermes equivalent here: Vault and secure forms,
 plugin marketplace (Hermes MCP servers and skills cover part of it), voice chat, the bot email address,
 pages, image/video generation, phone calls, team bots, X/Slack presence, and teaching a task by
 demonstration. Grok's illustrated mascots aren't copied; Crew's characters are its own (see PLAN.md).
+
+## Releases
+
+Push a tag (`git tag v0.3.1 && git push origin v0.3.1`) and the Release workflow builds the Linux AppImage
+and the universal macOS disk image and zip, tests them, and attaches them to a GitHub release. For signed
+and notarized macOS builds add these repository secrets: `MACOS_CERTIFICATE` (base64 .p12 of a Developer ID
+Application certificate), `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` (e.g. `Developer ID
+Application: Name (TEAMID)`), and for notarization `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`
+(an app-specific password).

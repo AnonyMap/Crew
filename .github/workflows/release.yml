@@ -1,6 +1,8 @@
-name: Release AppImage
+name: Release
 
-# Push a tag like v0.1.0 to build the AppImage and attach it to a GitHub release.
+# Push a tag like v0.3.1 to build Linux (AppImage) and macOS (universal .dmg/.zip) packages and
+# attach them to a GitHub release. Run it by hand (workflow_dispatch) to get the packages as
+# workflow artifacts without making a release.
 on:
   push:
     tags: ["v*"]
@@ -9,8 +11,12 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  appimage:
+  linux:
+    name: Linux AppImage (x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,13 +34,16 @@ jobs:
       - name: Build (glibc 2.31 floor)
         run: packaging/build-appimage.sh
       - name: Smoke test the AppImage (real Hermes + official container image)
+        # Reported, but doesn't hold the release back: the official image and Docker Hub are
+        # outside this repo's control.
+        continue-on-error: true
         env:
           SMOKE_HERMES: /tmp/hermes/bin/hermes
           SMOKE_IMAGE: nousresearch/hermes-agent:latest
         run: packaging/smoke.sh dist/Crew-*-x86_64.AppImage smoke-artifacts
       - uses: actions/upload-artifact@v4
         with:
-          name: crew-appimage
+          name: crew-linux
           path: |
             dist/*.AppImage
             smoke-artifacts/*.png
@@ -43,4 +52,52 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.AppImage
+          generate_release_notes: true
+
+  macos:
+    name: macOS app (Apple silicon + Intel)
+    runs-on: macos-latest
+    env:
+      HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests (unit, mock Hermes, headless GUI)
+        run: cargo test --release
+      - name: Import the Developer ID certificate (optional)
+        if: env.HAS_SIGNING == 'true'
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERTIFICATE }}
+          p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      - name: Build Crew.app and the disk image
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: packaging/build-macos.sh
+      - name: Check the packaged app runs
+        run: |
+          hdiutil attach dist/Crew-*-macos-universal.dmg -mountpoint /tmp/crewdmg -nobrowse
+          lipo -archs /tmp/crewdmg/Crew.app/Contents/MacOS/crew
+          /tmp/crewdmg/Crew.app/Contents/MacOS/crew --version
+          CREW_HOME="$RUNNER_TEMP/crew" /tmp/crewdmg/Crew.app/Contents/MacOS/crew doctor
+          hdiutil detach /tmp/crewdmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-macos
+          path: |
+            dist/*.dmg
+            dist/*.zip
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.dmg
+            dist/*.zip
           generate_release_notes: true

@@ -120,7 +120,9 @@ fn runtime() -> Result<Arc<tokio::runtime::Runtime>> {
 }
 
 fn has_display() -> bool {
-    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    // macOS always has its window server (Crew run over SSH still opens nothing useful there,
+    // but the GUI reports that itself).
+    cfg!(target_os = "macos") || std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn main() {
