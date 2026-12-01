@@ -71,11 +71,82 @@ impl CrewApp {
         let _ = p;
     }
 
+    /// Role, manager and direct reports.
+    fn details_team(&mut self, ui: &mut Ui, bot: &Bot) {
+        use crate::org::{Org, Role};
+        let p = theme::palette(self.dark());
+        let (manager_choices, reports): (Vec<(i64, String)>, Vec<Bot>) = {
+            let org = Org::new(&self.bots);
+            let below = org.descendants(bot.id);
+            (
+                org.tree()
+                    .into_iter()
+                    .filter(|(_, m)| m.id != bot.id && !below.contains(&m.id))
+                    .map(|(d, m)| (m.id, format!("{}{}", "  ".repeat(d), m.name)))
+                    .collect(),
+                org.reports(bot.id).into_iter().cloned().collect(),
+            )
+        };
+        let mut next: Option<Bot> = None;
+        egui::Grid::new(("team-grid", bot.id)).num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
+            ui.label(RichText::new("Role").small().color(p.muted));
+            let r = egui::ComboBox::from_id_salt(("role", bot.id)).selected_text(bot.role.label()).show_ui(ui, |ui| {
+                for r in crate::org::ROLES {
+                    if ui.selectable_label(bot.role == r, r.label()).on_hover_text(r.duties()).clicked() && bot.role != r {
+                        let mut b = bot.clone();
+                        b.role = r;
+                        next = Some(b);
+                    }
+                }
+            });
+            super::a11y_label(&r.response, "Choose role");
+            ui.end_row();
+            if bot.role != Role::Chief {
+                ui.label(RichText::new("Reports to").small().color(p.muted));
+                let current = bot.reports_to.and_then(|m| self.bot(m)).map(|m| m.name.clone()).unwrap_or_else(|| "Nobody".into());
+                let r = egui::ComboBox::from_id_salt(("reports_to", bot.id)).selected_text(current).show_ui(ui, |ui| {
+                    for (id, name) in &manager_choices {
+                        if ui.selectable_label(bot.reports_to == Some(*id), name).clicked() && bot.reports_to != Some(*id) {
+                            let mut b = bot.clone();
+                            b.reports_to = Some(*id);
+                            next = Some(b);
+                        }
+                    }
+                });
+                super::a11y_label(&r.response, "Choose manager");
+                ui.end_row();
+            }
+        });
+        egui::CollapsingHeader::new(RichText::new(format!("What a {} does", bot.role.label())).small().color(p.muted))
+            .id_salt(("duties", bot.id))
+            .show(ui, |ui| ui.label(RichText::new(bot.role.duties()).small().color(p.muted)));
+        if !reports.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Direct reports:").small().color(p.muted));
+                for r in &reports {
+                    if ui.link(RichText::new(&r.name).small()).clicked() {
+                        self.open_bot(r.id);
+                    }
+                }
+            });
+        }
+        if let Some(b) = next
+            && let Err(e) = self.engine.update_bot(&b)
+        {
+            self.toast(format!("{e:#}"));
+        }
+        ui.add_space(4.0);
+    }
+
     fn details_tab_profile(&mut self, ui: &mut Ui, bot: &Bot) {
         let p = theme::palette(self.dark());
         let dir = self.paths.avatars();
         ui.vertical_centered(|ui| {
-            if avatar::show(ui, &bot.avatar, 84.0, &mut self.images, &dir).on_hover_text("Change picture").clicked() {
+            let st = self.pet_state(bot.id);
+            if avatar::show_state(ui, &bot.avatar, 92.0, st, &mut self.images, &dir)
+                .on_hover_text(format!("{} · Change picture", st.label()))
+                .clicked()
+            {
                 self.dialog = Some(Dialog::Avatar(bot.id, AvatarDraft::from(&bot.avatar)));
             }
         });
@@ -97,12 +168,8 @@ impl CrewApp {
                 self.toast(format!("{e:#}"));
             }
         }
+        self.details_team(ui, bot);
         ui.horizontal(|ui| {
-            if bot.primary {
-                ui.label(RichText::new("★ Primary bot").color(p.warn));
-            } else if ui.button("Make primary bot").clicked() {
-                let _ = self.engine.set_primary(bot.id);
-            }
             let mut n = bot.notifications;
             if ui.checkbox(&mut n, "Notifications").on_hover_text("Alerts when it finishes or needs you").changed() {
                 let mut b = bot.clone();

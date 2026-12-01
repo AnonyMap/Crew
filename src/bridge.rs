@@ -34,7 +34,24 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 pub fn tool_list() -> Vec<Value> {
     let s = |d: &str| json!({"type": "string", "description": d});
     vec![
-        tool("list_bots", "List your teammates in Crew: their @slug, job and what they're doing right now.", json!({}), &[]),
+        tool(
+            "list_bots",
+            "Show the team as an org chart: each teammate's @slug, role, manager, job, what they're doing right now, and whether you can message them directly.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "escalate",
+            "Send a problem, decision or request outside your area up to your manager (the Chief of Staff escalates to the user). Their answer comes back to you here. Say what you need decided and what you recommend.",
+            json!({"issue": s("What needs your manager's decision or help, with your recommendation")}),
+            &["issue"],
+        ),
+        tool(
+            "set_reporting",
+            "Reorganise the team (Chief of Staff, or a Lead for bots in their own team): change who a bot reports to and/or its role (lead or specialist). Only after the user agreed.",
+            json!({"bot": s("The bot's @slug or name"), "manager": s("Its new manager's @slug or name (optional)"), "role": s("lead or specialist (optional)")}),
+            &["bot"],
+        ),
         tool(
             "message_bot",
             "Hand work to a teammate (asynchronous). They work on it in the background and their answer comes back to you as a new message in this conversation. Use for anything that takes more than a moment. Give one clear task with a finish line.",
@@ -81,7 +98,13 @@ pub fn tool_list() -> Vec<Value> {
         tool(
             "create_bot",
             "Create a new focused teammate for a long-lived job (only after the user agreed). It gets its own profile, memory and chat.",
-            json!({"name": s("Its name"), "label": s("Short title shown under the name"), "job": s("Its job, written like a job description: what it owns, its sources, what needs approval")}),
+            json!({
+                "name": s("Its name"),
+                "label": s("Short title shown under the name"),
+                "job": s("Its job, written like a job description: what it owns, its sources, what needs approval"),
+                "role": s("lead or specialist (default specialist)"),
+                "manager": s("Who it reports to: @slug (default: you if you're a Chief or Lead, else your manager)")
+            }),
             &["name", "job"],
         ),
     ]
@@ -152,25 +175,83 @@ async fn call_tool_inner(engine: &Engine, bot: &Bot, name: &str, args: &Value) -
     match name {
         "list_bots" => {
             let bots = engine.store().bots()?;
-            let lines: Vec<String> = bots
-                .iter()
-                .filter(|b| b.id != bot.id)
-                .map(|b| {
-                    format!(
-                        "- {} (@{}){}{}: {} [status: {}]",
-                        b.name,
-                        b.slug,
-                        if b.label.is_empty() { String::new() } else { format!(", {}", b.label) },
-                        if b.primary { ", primary" } else { "" },
-                        b.summary(),
-                        engine.status_line(b)
-                    )
-                })
-                .collect();
-            Ok(if lines.is_empty() { "You're the only bot so far.".into() } else { lines.join("\n") })
+            let org = crate::org::Org::new(&bots);
+            let chain = engine.config().behaviour.chain_of_command;
+            let mut lines = vec![];
+            for (depth, b) in org.tree() {
+                let reach = if b.id == bot.id {
+                    " ← you"
+                } else if org.allowed(bot.id, b.id, chain) {
+                    " [you can message]"
+                } else {
+                    " [via your manager]"
+                };
+                let label = if b.label.is_empty() || b.label.eq_ignore_ascii_case(b.role.label()) {
+                    String::new()
+                } else {
+                    format!(" · {}", b.label)
+                };
+                let status = engine.status_line(b);
+                let status = if status == b.label || status.is_empty() { "idle".to_string() } else { status };
+                lines.push(format!(
+                    "{}- {} (@{}), {}{label}: {} [{status}]{reach}",
+                    "  ".repeat(depth),
+                    b.name,
+                    b.slug,
+                    b.role.label(),
+                    b.summary()
+                ));
+            }
+            Ok(if bots.len() <= 1 { "You're the only bot so far.".into() } else { lines.join("\n") })
+        }
+        "escalate" => {
+            let issue = arg(args, "issue");
+            anyhow::ensure!(!issue.is_empty(), "say what you need decided");
+            engine.escalate(bot.id, &issue, chat)
+        }
+        "set_reporting" => {
+            let mut target = find(&arg(args, "bot"))?;
+            let bots = engine.store().bots()?;
+            let org = crate::org::Org::new(&bots);
+            let allowed =
+                bot.role == crate::org::Role::Chief || (bot.role == crate::org::Role::Lead && org.descendants(bot.id).contains(&target.id));
+            anyhow::ensure!(
+                allowed,
+                "only the Chief of Staff (or a Lead, inside their own team) can reorganise the team; escalate it instead"
+            );
+            let m = arg(args, "manager");
+            if !m.is_empty() {
+                let mgr = find(&m)?;
+                if bot.role == crate::org::Role::Lead {
+                    anyhow::ensure!(
+                        mgr.id == bot.id || org.descendants(bot.id).contains(&mgr.id),
+                        "a Lead can only move bots within their own team"
+                    );
+                }
+                target.reports_to = Some(mgr.id);
+            }
+            let r = arg(args, "role");
+            if !r.is_empty() {
+                let role = crate::org::Role::parse(&r);
+                anyhow::ensure!(role != crate::org::Role::Chief, "the user picks the Chief of Staff (Make primary bot)");
+                target.role = role;
+            }
+            engine.update_bot(&target)?;
+            let fresh = engine.store().bot(target.id)?;
+            let mgr = fresh.reports_to.and_then(|m| engine.store().bot(m).ok()).map(|m| m.name).unwrap_or_else(|| "nobody".into());
+            engine.store().add_message(
+                chat,
+                Author::System,
+                MsgKind::Notice,
+                &format!("{} reorganised the team: {} is now a {} reporting to {mgr}", bot.name, fresh.name, fresh.role.label()),
+                json!({}),
+            )?;
+            engine.bump();
+            Ok(format!("{} is now a {} reporting to {mgr}.", fresh.name, fresh.role.label()))
         }
         "message_bot" => {
             let to = find(&arg(args, "bot"))?;
+            engine.check_contact(bot.id, to.id)?;
             let msg = arg(args, "message");
             anyhow::ensure!(!msg.is_empty(), "say what you need from {}", to.name);
             let id = engine.handoff(bot.id, to.id, &msg, chat)?;
@@ -181,6 +262,7 @@ async fn call_tool_inner(engine: &Engine, bot: &Bot, name: &str, args: &Value) -
         }
         "ask_bot" => {
             let to = find(&arg(args, "bot"))?;
+            engine.check_contact(bot.id, to.id)?;
             let q = arg(args, "question");
             anyhow::ensure!(!q.is_empty(), "ask a question");
             anyhow::ensure!(to.id != bot.id, "that's you");
@@ -277,11 +359,23 @@ async fn call_tool_inner(engine: &Engine, bot: &Bot, name: &str, args: &Value) -
             Ok(format!("Deleted \"{}\".", r.name))
         }
         "create_bot" => {
+            let role = crate::org::Role::parse(&arg(args, "role"));
+            anyhow::ensure!(role != crate::org::Role::Chief, "there's one Chief of Staff; create a lead or specialist");
+            let m = arg(args, "manager");
+            let reports_to = if !m.is_empty() {
+                Some(find(&m)?.id)
+            } else if bot.role == crate::org::Role::Specialist {
+                bot.reports_to.or(Some(bot.id))
+            } else {
+                Some(bot.id)
+            };
             let nb = NewBot {
                 name: arg(args, "name"),
                 label: arg(args, "label"),
                 description: arg(args, "job"),
                 section: bot.section.clone(),
+                role: Some(role),
+                reports_to,
                 ..Default::default()
             };
             let b = engine.create_bot(nb)?;
@@ -293,7 +387,8 @@ async fn call_tool_inner(engine: &Engine, bot: &Bot, name: &str, args: &Value) -
                 json!({"bot": b.id}),
             )?;
             engine.bump();
-            Ok(format!("Created {} (@{}). They're on the team now; hand them work with message_bot.", b.name, b.slug))
+            let mgr = b.reports_to.and_then(|m| engine.store().bot(m).ok()).map(|m| m.name).unwrap_or_else(|| "nobody".into());
+            Ok(format!("Created {} (@{}), a {} reporting to {mgr}. Hand them work with message_bot.", b.name, b.slug, b.role.label()))
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }

@@ -50,8 +50,11 @@ async fn crew_drives_a_real_hermes_team() {
     };
     let llm = start_mock_llm().await;
     let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_path_buf();
     if std::env::var("CREW_KEEP").is_ok() {
         eprintln!("keeping {}", dir.path().display());
+        // Keep it even if the test fails.
+        std::mem::forget(dir);
     }
     let mut cfg = Config::default();
     cfg.onboarded = true;
@@ -68,7 +71,7 @@ async fn crew_drives_a_real_hermes_team() {
     cfg.behaviour.model_routing = false;
     cfg.behaviour.checkin_time = String::new();
     cfg.behaviour.desktop_notifications = false;
-    let paths = Paths::under(dir.path().join("crew"));
+    let paths = Paths::under(dir_path.join("crew"));
     let e = Engine::new(paths.clone(), cfg, tokio::runtime::Handle::current()).unwrap();
     // Bots exist before Hermes starts: their profiles are written at connect.
     let chief = e
@@ -99,10 +102,16 @@ async fn crew_drives_a_real_hermes_team() {
     e.send(lchat.id, "hello ledger").unwrap();
     wait_for(90, "ledger reply", || texts(&e, lchat.id).iter().any(|t| t.starts_with("Echo:") && t.contains("hello ledger")), &e).await;
     let reqs = llm.state.requests.lock().unwrap().clone();
-    let req = reqs.iter().rev().find(|r| r.to_string().contains("hello ledger")).expect("the provider saw the message").clone();
+    // Skip auxiliary calls (Hermes 0.21 also asks the model for a session title): the agent turn has tools.
+    let req = reqs
+        .iter()
+        .rev()
+        .find(|r| r.to_string().contains("hello ledger") && r["tools"].as_array().is_some_and(|t| !t.is_empty()))
+        .expect("the provider saw the message")
+        .clone();
     assert_eq!(req["auth"], "Bearer sk-test-provider-key", "Crew's provider key reaches Hermes");
     let system = req["messages"][0]["content"].as_str().unwrap_or_default().to_string();
-    assert!(system.contains("You are Ledger, Expenses"), "SOUL.md is the persona");
+    assert!(system.contains("You are Ledger, Expenses"), "SOUL.md is the persona: {}", &system[..system.len().min(1500)]);
     assert!(system.contains("[Crew] You are Ledger (@ledger)"), "instructions are layered on top");
     let tools: Vec<String> = req["tools"]
         .as_array()
@@ -155,13 +164,38 @@ async fn crew_drives_a_real_hermes_team() {
     wait_for(90, "run finished", || idle(&e), &e).await;
     assert!(victim.exists(), "denied command didn't run");
 
-    // 5. Hermes kept a session per bot conversation.
+    // 5. The hierarchy through Hermes's MCP client: a specialist can't go around its manager,
+    //    and escalating goes up the chain and comes back.
+    let scout = e
+        .create_bot(NewBot { name: "Scout".into(), label: "Research".into(), role: Some(crew::org::Role::Lead), ..Default::default() })
+        .unwrap();
+    let mut l = e.store().bot(ledger.id).unwrap();
+    l.reports_to = Some(scout.id);
+    e.update_bot(&l).unwrap();
+    e.send(lchat.id, r#"TOOL mcp__crew__message_bot {"bot": "chief", "message": "approve my budget"}"#).unwrap();
+    wait_for(90, "chain refusal", || texts(&e, lchat.id).iter().any(|t| t.contains("isn't in your chain of command")), &e).await;
+    let before = e.store().handoffs(false).unwrap().len();
+    e.send(lchat.id, r#"TOOL mcp__crew__escalate {"issue": "Is a $40 taxi OK?"}"#).unwrap();
+    wait_for(
+        120,
+        "escalation answered",
+        || {
+            e.store()
+                .handoffs(false)
+                .unwrap()
+                .iter()
+                .any(|h| h.from_bot == ledger.id && h.to_bot == scout.id && h.status == HandoffStatus::Answered)
+        },
+        &e,
+    )
+    .await;
+    assert_eq!(e.store().handoffs(false).unwrap().len(), before + 1);
+    wait_for(60, "settled", || idle(&e), &e).await;
+
+    // 6. Hermes kept a session per bot conversation.
     let sessions = e.client().sessions("ledger", 20).await.unwrap();
     assert!(sessions.iter().any(|s| s["id"].as_str().is_some_and(|id: &str| id.starts_with("crew-ledger-c"))), "{sessions:?}");
     let _: Vec<Value> = sessions;
 
     e.stop_backend().await.unwrap();
-    if std::env::var("CREW_KEEP").is_ok() {
-        let _ = dir.keep();
-    }
 }

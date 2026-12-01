@@ -100,6 +100,7 @@ impl CrewApp {
             let ui_keep = c.ui.clone();
             *c = new;
             c.ui.show_details = ui_keep.show_details;
+            c.ui.team_view = ui_keep.team_view;
         });
         match res {
             Ok(()) => {
@@ -132,9 +133,16 @@ impl CrewApp {
             ui.label("Text size");
             ui.add(egui::Slider::new(&mut d.cfg.ui.scale, 0.8..=2.0).step_by(0.05));
         });
+        ui.checkbox(&mut d.cfg.ui.animate, "Animate bots")
+            .on_hover_text("Bots breathe, blink, bounce while they work and celebrate when they finish. Off: still pictures (less CPU).");
         ui.add_space(8.0);
         ui.label(RichText::new("Bots").strong());
         field(ui, "Primary bot check-in time", &mut d.cfg.behaviour.checkin_time, "HH:MM, blank = off", false);
+        ui.checkbox(
+            &mut d.cfg.behaviour.chain_of_command,
+            "Chain of command: bots message their manager, reports and teammates, and escalate the rest",
+        )
+        .on_hover_text("Off: any bot can message any other bot");
         ui.checkbox(&mut d.cfg.behaviour.follow_up_handoffs, "When a handoff comes back, give the bot that asked a turn to act on it");
         ui.horizontal(|ui| {
             ui.label("Nudge stalled handoffs after (minutes, 0 = never)");

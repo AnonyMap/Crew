@@ -38,7 +38,8 @@ async fn dm_turn_uses_the_bots_profile_and_keeps_history() {
     assert_eq!(r["session_key_header"], "crew:bot:ledger");
     let instr = r["instructions"].as_str().unwrap();
     assert!(instr.contains("You are Ledger (@ledger), Expenses"));
-    assert!(instr.contains("- Chief (@chief), primary: Coordinates."), "{instr}");
+    assert!(instr.contains("- Chief (@chief), Chief of Staff: Coordinates."), "{instr}");
+    assert!(instr.contains("You report to Chief (@chief, Chief of Staff)"), "{instr}");
     assert!(instr.contains("message_bot"), "bridge tools are offered when profiles are per bot");
     let hist = r["conversation_history"].as_array().unwrap();
     assert_eq!(hist.len(), 2);
@@ -537,4 +538,118 @@ async fn templates_duplicate_and_delete() {
     assert!(!dir.exists());
     assert!(e.store().routines(Some(copy.id)).unwrap().is_empty());
     assert!(matches!(e.backend_state(), BackendState::Ready));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hierarchy_chain_of_command_escalation_and_reorgs() {
+    use crew::character::PetState;
+    use crew::org::Role;
+    let s = setup().await;
+    let e = &s.engine;
+    let chief = e.create_bot(NewBot { primary: true, ..nb("Chief", "Chief of Staff", "Coordinates.") }).unwrap();
+    let ops = e.create_bot(NewBot { role: Some(Role::Lead), ..nb("Ops", "Operations lead", "Runs operations.") }).unwrap();
+    let ledger = e.create_bot(NewBot { reports_to: Some(ops.id), ..nb("Ledger", "Expenses", "Receipts.") }).unwrap();
+    let scout = e.create_bot(nb("Scout", "Research", "Finds things.")).unwrap();
+    assert_eq!((ops.role, ops.reports_to), (Role::Lead, Some(chief.id)));
+    assert_eq!((scout.role, scout.reports_to), (Role::Specialist, Some(chief.id)));
+    assert_eq!(ledger.reports_to, Some(ops.id));
+
+    // The prompt tells each bot where it sits.
+    let lchat = e.store().dm_chat(ledger.id).unwrap();
+    e.send(lchat.id, "hi").unwrap();
+    eventually(10, "ledger reply", || texts(e, lchat.id).len() == 2).await;
+    let instr = s.mock.runs_for("ledger")[0]["instructions"].as_str().unwrap().to_string();
+    assert!(instr.contains("Your role: Specialist") && instr.contains("You report to Ops (@ops, Lead)"), "{instr}");
+    assert!(instr.contains("  - Ops (@ops), Lead") && instr.contains("    - Ledger (@ledger), Specialist"), "{instr}");
+    // The character waves after finishing, then settles.
+    assert_eq!(e.pet_state(ledger.id), PetState::Wave);
+
+    // A specialist can't go around its manager to another team.
+    e.send(lchat.id, r#"BRIDGE: message_bot {"bot": "@scout", "message": "find me a cab"}"#).unwrap();
+    eventually(10, "refusal", || {
+        texts(e, lchat.id).iter().any(|t| t.contains("isn't in your chain of command") && t.contains("Ops (@ops)"))
+    })
+    .await;
+    assert!(e.store().handoffs(false).unwrap().is_empty());
+    // list_bots shows the tree and who is reachable.
+    e.send(lchat.id, r#"BRIDGE: list_bots {}"#).unwrap();
+    eventually(10, "org chart", || {
+        texts(e, lchat.id)
+            .iter()
+            .any(|t| t.contains("- Scout (@scout), Specialist") && t.contains("[via your manager]") && t.contains("← you"))
+    })
+    .await;
+
+    // Escalating goes to the manager, whose answer comes back.
+    e.send(lchat.id, r#"BRIDGE: escalate {"issue": "Approve the $40 taxi?"}"#).unwrap();
+    eventually(10, "escalation answered", || {
+        e.store()
+            .handoffs(false)
+            .unwrap()
+            .iter()
+            .any(|h| h.from_bot == ledger.id && h.to_bot == ops.id && h.status == HandoffStatus::Answered)
+    })
+    .await;
+    let ops_run = s.mock.runs_for("ops").pop().unwrap();
+    assert_eq!(ops_run["input"], "Approve the $40 taxi?");
+    assert!(ops_run["instructions"].as_str().unwrap().contains("escalat"), "{}", ops_run["instructions"]);
+    eventually(10, "answer back to ledger", || {
+        e.store().messages(lchat.id, 80).unwrap().iter().any(|m| m.kind == MsgKind::Handoff && m.text.contains("Ops answered"))
+    })
+    .await;
+
+    // The Chief escalates to the user.
+    let cchat = e.store().dm_chat(chief.id).unwrap();
+    e.send(cchat.id, r#"BRIDGE: escalate {"issue": "Budget is over by 10%. Cut travel?"}"#).unwrap();
+    eventually(10, "chief escalation", || {
+        e.store()
+            .messages(cchat.id, 50)
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "Budget is over by 10%. Cut travel?" && m.meta["attention"] == true)
+    })
+    .await;
+
+    // A lead can only reorganise its own team; the Chief can reorganise anyone.
+    let ochat = e.store().dm_chat(ops.id).unwrap();
+    e.send(ochat.id, r#"BRIDGE: set_reporting {"bot": "@scout", "manager": "@ops"}"#).unwrap();
+    eventually(10, "lead refused", || texts(e, ochat.id).iter().any(|t| t.contains("only the Chief of Staff"))).await;
+    e.send(cchat.id, r#"BRIDGE: set_reporting {"bot": "@scout", "manager": "@ops", "role": "lead"}"#).unwrap();
+    eventually(10, "reorg", || e.store().bot(scout.id).unwrap().reports_to == Some(ops.id)).await;
+    assert_eq!(e.store().bot(scout.id).unwrap().role, Role::Lead);
+    // Now Ledger and Scout are peers under Ops.
+    assert!(e.check_contact(ledger.id, scout.id).is_ok());
+
+    // No management loops, and turning chain of command off lifts the limits.
+    let mut c = e.store().bot(chief.id).unwrap();
+    c.reports_to = Some(ledger.id);
+    assert!(e.update_bot(&c).is_err());
+    let mut l = e.store().bot(ledger.id).unwrap();
+    l.reports_to = Some(scout.id);
+    e.update_bot(&l).unwrap();
+    let mut o = e.store().bot(ops.id).unwrap();
+    o.reports_to = Some(ledger.id);
+    assert!(e.update_bot(&o).is_err(), "Ops manages Scout manages Ledger");
+    // Promoting a bot to Chief makes it primary and demotes the old Chief.
+    let mut sc = e.store().bot(scout.id).unwrap();
+    sc.role = Role::Chief;
+    e.update_bot(&sc).unwrap();
+    let sc = e.store().bot(scout.id).unwrap();
+    assert!(sc.primary && sc.reports_to.is_none());
+    let old = e.store().bot(chief.id).unwrap();
+    assert!(!old.primary && old.role != Role::Chief && old.reports_to == Some(scout.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chain_of_command_can_be_turned_off() {
+    let s = setup_with(true, false, |c| c.behaviour.chain_of_command = false).await;
+    let e = &s.engine;
+    let _chief = e.create_bot(NewBot { primary: true, ..nb("Chief", "", "") }).unwrap();
+    let ops = e.create_bot(NewBot { role: Some(crew::org::Role::Lead), ..nb("Ops", "", "") }).unwrap();
+    let ledger = e.create_bot(NewBot { reports_to: Some(ops.id), ..nb("Ledger", "", "") }).unwrap();
+    let scout = e.create_bot(nb("Scout", "", "")).unwrap();
+    assert!(e.check_contact(ledger.id, scout.id).is_ok());
+    let lchat = e.store().dm_chat(ledger.id).unwrap();
+    e.send(lchat.id, r#"BRIDGE: message_bot {"bot": "@scout", "message": "find me a cab"}"#).unwrap();
+    eventually(10, "handoff answered", || e.store().handoffs(false).unwrap().iter().any(|h| h.status == HandoffStatus::Answered)).await;
 }

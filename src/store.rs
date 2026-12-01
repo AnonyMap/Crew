@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::avatar::Avatar;
+use crate::org::Role;
 
 pub type BotId = i64;
 pub type ChatId = i64;
@@ -40,6 +41,10 @@ pub struct Bot {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub created_at: DateTime<Utc>,
+    /// Place in the hierarchy (the Chief of Staff is the primary bot).
+    pub role: Role,
+    /// Manager; `None` for the Chief (or a bot at the top of its own tree).
+    pub reports_to: Option<BotId>,
 }
 
 impl Bot {
@@ -68,6 +73,10 @@ pub struct NewBot {
     pub avatar: Option<Avatar>,
     pub primary: bool,
     pub section: String,
+    /// Defaults: Chief if primary, else Specialist.
+    pub role: Option<Role>,
+    /// Defaults to the Chief of Staff.
+    pub reports_to: Option<BotId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +279,9 @@ CREATE TABLE IF NOT EXISTS bots (
   sort INTEGER NOT NULL DEFAULT 0,
   tokens_in INTEGER NOT NULL DEFAULT 0,
   tokens_out INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'specialist',
+  reports_to INTEGER REFERENCES bots(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS chats (
   id INTEGER PRIMARY KEY,
@@ -377,7 +388,7 @@ pub fn valid_profile_id(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
-const BOT_COLS: &str = "id, slug, name, label, description, avatar, is_primary, pinned, hidden, section, notifications, model, profile_override, sort, tokens_in, tokens_out, created_at";
+const BOT_COLS: &str = "id, slug, name, label, description, avatar, is_primary, pinned, hidden, section, notifications, model, profile_override, sort, tokens_in, tokens_out, created_at, role, reports_to";
 
 fn row_bot(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     let avatar: String = r.get(5)?;
@@ -399,6 +410,8 @@ fn row_bot(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
         tokens_in: r.get(14)?,
         tokens_out: r.get(15)?,
         created_at: ts(r.get(16)?),
+        role: Role::parse(&r.get::<_, String>(17)?),
+        reports_to: r.get(18)?,
     })
 }
 
@@ -468,12 +481,30 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Self::init(conn)
     }
 
     pub fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        // Databases from Crew 0.1 predate the hierarchy columns: add them before the schema
+        // (whose CREATE TABLE IF NOT EXISTS leaves existing tables alone).
+        let has_bots =
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bots'", [], |r| r.get::<_, i64>(0))? > 0;
+        if has_bots {
+            let cols: Vec<String> =
+                conn.prepare("PRAGMA table_info(bots)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?;
+            if !cols.iter().any(|c| c == "role") {
+                conn.execute_batch(
+                    "ALTER TABLE bots ADD COLUMN role TEXT NOT NULL DEFAULT 'specialist';
+                     ALTER TABLE bots ADD COLUMN reports_to INTEGER REFERENCES bots(id) ON DELETE SET NULL;
+                     UPDATE bots SET role = 'chief' WHERE is_primary = 1;
+                     UPDATE bots SET reports_to = (SELECT id FROM bots p WHERE p.is_primary = 1) WHERE is_primary = 0;",
+                )?;
+            }
+        }
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
     }
@@ -500,25 +531,19 @@ impl Store {
         }
         let avatar = nb.avatar.unwrap_or_else(|| Avatar::for_name(name));
         let sort: i64 = self.conn.query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM bots", [], |r| r.get(0))?;
-        if nb.primary {
-            self.conn.execute("UPDATE bots SET is_primary = 0", [])?;
-        }
+        let chief = self.primary_bot()?;
+        let wants_chief = nb.primary || nb.role == Some(Role::Chief);
+        let role = if wants_chief { Role::Chief } else { nb.role.unwrap_or_default() };
+        let reports_to = if wants_chief { None } else { nb.reports_to.filter(|m| self.bot(*m).is_ok()).or(chief.as_ref().map(|c| c.id)) };
         self.conn.execute(
-            "INSERT INTO bots (slug, name, label, description, avatar, is_primary, section, sort, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            params![
-                slug,
-                name,
-                nb.label.trim(),
-                nb.description.trim(),
-                serde_json::to_string(&avatar)?,
-                nb.primary as i64,
-                nb.section,
-                sort,
-                now()
-            ],
+            "INSERT INTO bots (slug, name, label, description, avatar, is_primary, section, sort, created_at, role, reports_to) VALUES (?,?,?,?,?,0,?,?,?,?,?)",
+            params![slug, name, nb.label.trim(), nb.description.trim(), serde_json::to_string(&avatar)?, nb.section, sort, now(), role.as_str(), reports_to],
         )?;
         let id = self.conn.last_insert_rowid();
         self.conn.execute("INSERT INTO chats (kind, bot_id, title, last_activity) VALUES ('dm', ?, '', ?)", params![id, now()])?;
+        if wants_chief {
+            self.set_primary(id)?;
+        }
         self.bot(id)
     }
 
@@ -549,8 +574,25 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE is_primary = 1"), [], row_bot).optional()?)
     }
 
+    /// Make `id` the primary bot and Chief of Staff. The previous Chief becomes a Lead (if it has
+    /// reports) or a Specialist reporting to the new Chief; bots without a manager report to it.
     pub fn set_primary(&self, id: BotId) -> Result<()> {
+        self.bot(id)?;
+        let old: Vec<BotId> = {
+            let mut st = self.conn.prepare("SELECT id FROM bots WHERE (is_primary = 1 OR role = 'chief') AND id != ?")?;
+            st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for o in old {
+            let has_reports: i64 =
+                self.conn.query_row("SELECT COUNT(*) FROM bots WHERE reports_to = ? AND id != ?", params![o, id], |r| r.get(0))?;
+            self.conn.execute(
+                "UPDATE bots SET role = ?, reports_to = ? WHERE id = ?",
+                params![if has_reports > 0 { "lead" } else { "specialist" }, id, o],
+            )?;
+        }
         self.conn.execute("UPDATE bots SET is_primary = (id = ?)", [id])?;
+        self.conn.execute("UPDATE bots SET role = 'chief', reports_to = NULL WHERE id = ?", [id])?;
+        self.conn.execute("UPDATE bots SET reports_to = ? WHERE reports_to IS NULL AND id != ?", params![id, id])?;
         Ok(())
     }
 
@@ -559,7 +601,7 @@ impl Store {
             bail!("a bot needs a name");
         }
         self.conn.execute(
-            "UPDATE bots SET name=?, label=?, description=?, avatar=?, pinned=?, hidden=?, section=?, notifications=?, model=?, profile_override=?, sort=? WHERE id=?",
+            "UPDATE bots SET name=?, label=?, description=?, avatar=?, pinned=?, hidden=?, section=?, notifications=?, model=?, profile_override=?, sort=?, role=?, reports_to=? WHERE id=?",
             params![
                 b.name.trim(),
                 b.label.trim(),
@@ -572,6 +614,8 @@ impl Store {
                 b.model.trim(),
                 b.profile_override.trim(),
                 b.sort,
+                if b.role == Role::Chief && !b.primary { Role::Lead.as_str() } else { b.role.as_str() },
+                if b.primary { None } else { b.reports_to.filter(|m| *m != b.id) },
                 b.id
             ],
         )?;
@@ -586,7 +630,11 @@ impl Store {
 
     /// Deletes the bot with its conversations, routines and handoffs.
     pub fn delete_bot(&self, id: BotId) -> Result<()> {
-        // Group chats lose the member; a group left with fewer than two bots stays readable.
+        // Its reports move up to its manager. Group chats lose the member; a group left with
+        // fewer than two bots stays readable.
+        let manager: Option<BotId> =
+            self.conn.query_row("SELECT reports_to FROM bots WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+        self.conn.execute("UPDATE bots SET reports_to = ? WHERE reports_to = ?", params![manager, id])?;
         self.conn.execute("DELETE FROM chats WHERE kind='dm' AND bot_id = ?", [id])?;
         self.conn.execute("DELETE FROM bots WHERE id = ?", [id])?;
         Ok(())
@@ -1078,6 +1126,53 @@ mod tests {
         s.set_primary(a.id).unwrap();
         assert_eq!(s.primary_bot().unwrap().unwrap().id, a.id);
         assert!(!s.bot(b.id).unwrap().primary);
+    }
+
+    #[test]
+    fn hierarchy_defaults_primary_transfer_and_delete() {
+        let s = Store::in_memory().unwrap();
+        let a = s.create_bot(NewBot { name: "A".into(), ..Default::default() }).unwrap();
+        assert_eq!((a.role, a.reports_to), (Role::Specialist, None), "no chief yet");
+        let chief = s.create_bot(NewBot { name: "Chief".into(), primary: true, ..Default::default() }).unwrap();
+        assert_eq!((chief.role, chief.reports_to), (Role::Chief, None));
+        assert_eq!(s.bot(a.id).unwrap().reports_to, Some(chief.id), "orphans join the new chief");
+        let lead = s.create_bot(NewBot { name: "Lead".into(), role: Some(Role::Lead), ..Default::default() }).unwrap();
+        let spec = s.create_bot(NewBot { name: "Spec".into(), reports_to: Some(lead.id), ..Default::default() }).unwrap();
+        assert_eq!(lead.reports_to, Some(chief.id));
+        assert_eq!(spec.reports_to, Some(lead.id));
+        // Promote the lead: the old chief (with reports) becomes a lead under it.
+        s.set_primary(lead.id).unwrap();
+        let (l, c) = (s.bot(lead.id).unwrap(), s.bot(chief.id).unwrap());
+        assert_eq!((l.role, l.reports_to, l.primary), (Role::Chief, None, true));
+        assert_eq!((c.role, c.reports_to, c.primary), (Role::Lead, Some(lead.id), false));
+        // Deleting a manager moves its reports up.
+        s.delete_bot(chief.id).unwrap();
+        assert_eq!(s.bot(a.id).unwrap().reports_to, Some(lead.id));
+        // A non-primary bot can't claim the chief role through update.
+        let mut x = s.bot(spec.id).unwrap();
+        x.role = Role::Chief;
+        s.update_bot(&x).unwrap();
+        assert_eq!(s.bot(spec.id).unwrap().role, Role::Lead);
+    }
+
+    #[test]
+    fn migrates_a_crew_0_1_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("crew.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE bots (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '{}', is_primary INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, section TEXT NOT NULL DEFAULT '', notifications INTEGER NOT NULL DEFAULT 1, model TEXT NOT NULL DEFAULT '', profile_override TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                 INSERT INTO bots (slug, name, avatar, is_primary, created_at) VALUES ('chief', 'Chief', '{\"shape\":\"star\",\"color\":1,\"face\":true,\"image\":null}', 1, '2026-11-30T00:00:00Z'), ('ops', 'Ops', '{}', 0, '2026-11-30T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&p).unwrap();
+        let bots = s.bots().unwrap();
+        assert_eq!(bots[0].role, Role::Chief);
+        assert_eq!(bots[1].reports_to, Some(bots[0].id));
+        assert_eq!(bots[0].avatar.shape, crate::avatar::Shape::Star, "old avatars still parse");
+        assert!(s.create_bot(NewBot { name: "New".into(), ..Default::default() }).is_ok());
     }
 
     #[test]

@@ -30,7 +30,11 @@ impl CrewApp {
                     match chat.kind {
                         ChatKind::Dm => {
                             if let Some(b) = members.first() {
-                                if avatar::show(ui, &b.avatar, 34.0, &mut self.images, &dir).on_hover_text("Change picture").clicked() {
+                                let st = self.pet_state(b.id);
+                                if avatar::show_state(ui, &b.avatar, 38.0, st, &mut self.images, &dir)
+                                    .on_hover_text(format!("{} · Change picture", st.label()))
+                                    .clicked()
+                                {
                                     self.dialog = Some(Dialog::Avatar(b.id, super::dialogs::AvatarDraft::from(&b.avatar)));
                                 }
                                 ui.vertical(|ui| {
@@ -57,7 +61,8 @@ impl CrewApp {
                         }
                         ChatKind::Group => {
                             for m in members.iter().take(4) {
-                                avatar::show(ui, &m.avatar, 26.0, &mut self.images, &dir);
+                                let st = self.pet_state(m.id);
+                                avatar::show_state(ui, &m.avatar, 28.0, st, &mut self.images, &dir);
                             }
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&chat.title).strong().size(16.0));
@@ -159,7 +164,12 @@ impl CrewApp {
             ui.add_space(ui.available_height() * 0.16);
             match (kind, members.first()) {
                 (ChatKind::Dm, Some(b)) => {
-                    avatar::show(ui, &b.avatar, 88.0, &mut self.images, &dir);
+                    // The welcome character waves hello.
+                    let st = match self.pet_state(b.id) {
+                        crate::character::PetState::Idle => crate::character::PetState::Wave,
+                        s => s,
+                    };
+                    avatar::show_state(ui, &b.avatar, 104.0, st, &mut self.images, &dir);
                     ui.add_space(6.0);
                     ui.label(RichText::new(&b.name).size(24.0).strong());
                     if !b.label.is_empty() {
@@ -402,7 +412,8 @@ impl CrewApp {
         let dir = self.paths.avatars();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            avatar::show(ui, &b.avatar, 24.0, &mut self.images, &dir);
+            let st = self.pet_state(b.id);
+            avatar::show_state(ui, &b.avatar, 30.0, st, &mut self.images, &dir);
             ui.label(RichText::new(&b.name).strong());
             let secs = l.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
             let what = match &l.tool {

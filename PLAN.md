@@ -82,6 +82,11 @@ src/
   config.rs      paths (XDG / CREW_HOME), settings, provider presets, 0600 atomic writes
   store.rs       SQLite: bots, chats (DMs + groups), members, messages, handoffs, routines, runs, rules, facts
   avatar.rs      shape + colour characters (outline geometry, rasterizer)
+  character.rs   animated characters: Hermes pet states, poses (breath, blink, bounce, wave, jump,
+                 droop, sleep), effects, vector primitives + a supersampling rasterizer
+  pets.rs        petdex/Hermes pets: spritesheet grid + state rows, import, discovery, export of a
+                 bot's character as a Hermes pet
+  org.rs         roles (Chief of Staff, Lead, Specialist), reporting tree, chain-of-command policy
   hermes/        client (Runs API, approvals, stop, sessions, skills), SSE events, HERMES_HOME writer,
                  launchers (docker/podman, detached local process)
   engine.rs      per-bot queues (user first), turns, live state, approvals + rules, handoffs, ask_bot,
@@ -93,11 +98,30 @@ src/
   schedule.rs    plain-language and cron schedules in a time zone, DST-safe
   templates.rs   suggested teammates, template JSON
   provider.rs    direct OpenAI-compatible calls (test, models, routing)
-  gui/           sidebar, chat, details, dialogs + palette + onboarding, settings, theme, avatar painter
+  gui/           sidebar (team tree), org chart, chat, details, dialogs + palette + onboarding, settings,
+                 theme, animated avatar painter
   main.rs        CLI
 ```
 
-## 4. Tests (v0.1.0)
+## 4. Tests
+
+**v0.2.0** (hierarchy, animated bots, Hermes 0.21): **87 automated** — 54 unit (roles and the reporting
+tree, chain-of-command policy, loops, migrations of 0.1 databases, character states and poses, spritesheet
+layout/export/import, Podman args, Hermes 0.21 profile settings), 19 engine integration (chain refusals,
+escalation to the manager and from the Chief to the user, reorganising through the bridge, promotions,
+chain off), 12 headless GUI (org chart layout, drag a bot onto a new manager, click to open, Role and
+Reports-to pickers, character state follows working / waiting on approval / done, ~30 fps repaint and off
+when animation is off, importing a Hermes pet and exporting a bot as one), plus the gated end-to-end tests:
+**real Hermes 0.19 and 0.21.5** as local processes (now including a chain-of-command refusal and an
+escalation made by the model over Hermes's MCP client; 0.21 also beside a second, user-owned gateway) and
+the container backend. Hermes 0.21's own pet loader reads Crew's exported sheets (7 states × 6 frames).
+Found and fixed by those runs: Hermes 0.21 defers MCP tools behind `tool_search` (Crew now turns it off in
+bot profiles unless the user set it), discovers a new profile's MCP servers only when it starts serving it
+(Crew sends the gateway's `rescan-profiles` control verb and holds that bot's first turn until it's
+served), allows one multiplexing gateway per OS user (Crew's managed gateway gets its own
+`HERMES_GATEWAY_LOCK_DIR`), and sends an extra title-generation request per new session.
+
+**v0.1.0:**
 
 * **68 automated** (`cargo test`): 41 unit; 17 engine integration against a mock Hermes (profiles, SSE,
   approvals, stop, 401-per-profile) with Crew's real bridge; 8 headless GUI (egui_kittest); and two gated
@@ -123,6 +147,9 @@ src/
   version-sensitive parts are adaptive (per-profile keys, approval identities, event shapes), but a future
   gateway that loads per-profile MCP configs would make the header identity work directly (already
   supported) and might change multiplex rules.
+* **R1b Hermes 0.21** changes three things Crew depends on (tool search, per-profile MCP discovery,
+  one gateway per user); all three are handled and tested, but `tools.tool_search.enabled: off` is a
+  per-profile trade: bots with many other MCP servers carry all their schemas in context.
 * **R2 Caller identity** relies on `tool.started` arriving around the MCP call. Hermes 0.19 sends no
   preview for MCP tools, so two bots calling the same team tool within the same instant are told apart by
   order only.
@@ -134,18 +161,32 @@ src/
 * **R5 Official image specifics** (UID mapping, config migrations on boot) are handled per the docs but
   were not exercised against the real image here.
 
-## 6. Cute bot profiles (next)
+## 6. Cute bots and the hierarchy (v0.2.0)
 
-Today's avatars are procedural shape + colour characters with a face (original art, any size). Paths to
-real character bots, in order of effort:
-1. **Hermes pets**: Hermes 0.19 ships `hermes pets` (petdex animated sprite pets that react to agent
-   activity, configured per profile under `display.pet.*`). Crew can read a profile's selected pet, fetch
-   its sprite sheet from the petdex gallery, and animate it in egui (idle / thinking / working / done states
-   driven by run events).
-2. **Generated avatars**: an image model via the user's provider (DeepInfra hosts several) from a short
-   description, as Grok Bot's Generate tab does; stored like uploads.
-3. **Expressions**: extend the procedural characters with states (blink, working spinner, needs-approval
-   alert) using the same run events.
+**Animated characters.** Each bot's state comes from what Hermes reports, using Hermes's own pet
+taxonomy and priority: failed > jump (celebrate: a handoff, escalation or routine finished) > wave (a
+reply finished) > waiting (an approval card is open) > run (a tool is running) > review (thinking, no text
+yet) > idle, plus sleep while the backend is down. The character is drawn from vector primitives each frame
+(breathing, seeded blinks and glances, squash-and-stretch bounce, tilt, wave, droop) with effects
+(thought dots, "!" bubble, motion lines, sweat drop, sparkles, Zzz). The same primitives rasterize into a
+petdex spritesheet (192×208 frames, 6 per state, Codex 9-row layout with mirrored running-left), so a
+bot can **be** a Hermes pet (`pets/crew-<slug>/` + `display.pet` in its profile) and animate in Hermes's
+CLI/TUI/desktop; a petdex pet from Hermes can in turn be a bot's picture, played by state from its sheet.
+Uploaded pictures bounce with the same poses.
+
+**Hierarchy.** Roles are Chief of Staff (= the primary bot; one), Lead and Specialist; every other bot
+reports to someone (default: the Chief). The org goes into SOUL.md (role and duties) and every turn's
+instructions (manager, direct reports, the team as an indented tree, who the bot may contact). With chain
+of command on (default), `message_bot`/`ask_bot` and HANDOFF lines reach the manager, direct reports and
+teammates with the same manager; a Lead reaches its whole team and the Chief anyone. Refusals say which
+manager to ask and who is reachable. `escalate` hands an issue to the manager (answer comes back as a
+follow-up turn) or, for the Chief, to the user. The Chief (or a Lead inside its team) can `create_bot`
+under itself and `set_reporting`. The GUI has the team tree in the sidebar, an Org chart (drag to
+reassign), Role/Reports-to pickers, and role/manager in New bot. No loops: a bot can't report to itself or
+anyone below it; deleting a manager moves its reports up.
+
+**Still to do:** generated avatars (an image model through the user's provider), petdex gallery browsing
+(Hermes 0.21 has `install_pet`), per-role default skills, an "all hands" group chat derived from the org.
 
 ## 7. Milestones
 
@@ -153,5 +194,7 @@ real character bots, in order of effort:
 2. ✅ Engine: turns, approvals + rules, MCP bridge handoffs, groups, routines, check-ins.
 3. ✅ GUI + CLI.
 4. ✅ Tests incl. real Hermes and container; AppImage + smoke test.
-5. Next: cute bots (§6), Hermes kanban as an optional handoff transport, teach-a-task via Hermes skills,
+5. ✅ v0.2.0: animated characters + Hermes pets both ways, hierarchy with chain of command and
+   escalation, org chart, Hermes 0.21 compatibility, Podman `--userns=keep-id`.
+6. Next: generated avatars, petdex gallery, Hermes kanban as an optional handoff transport, teach-a-task via Hermes skills,
    voice (Hermes TTS/STT), connected apps through Hermes MCP catalog, aarch64 AppImage, publish.

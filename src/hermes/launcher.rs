@@ -70,8 +70,19 @@ pub fn spec_hash(cs: &ContainerSettings, home: &Path, workspace: &Path) -> Strin
     format!("{h:016x}")
 }
 
+/// Is this runtime binary Podman (rootless by default)?
+pub fn is_podman(runtime: &str) -> bool {
+    Path::new(runtime).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("podman"))
+}
+
 /// `docker run` arguments for the managed gateway (without the runtime binary).
 pub fn run_args(cs: &ContainerSettings, home: &Path, workspace: &Path) -> Vec<String> {
+    run_args_for("docker", cs, home, workspace)
+}
+
+/// Like [`run_args`] for a given runtime: rootless Podman keeps the user's id inside the
+/// container so files Hermes writes into the bind mounts stay the user's.
+pub fn run_args_for(runtime: &str, cs: &ContainerSettings, home: &Path, workspace: &Path) -> Vec<String> {
     let (uid, gid) = ids();
     let mut a: Vec<String> = vec![
         "run".into(),
@@ -91,6 +102,9 @@ pub fn run_args(cs: &ContainerSettings, home: &Path, workspace: &Path) -> Vec<St
         "-e".into(),
         format!("HERMES_GID={gid}"),
     ];
+    if is_podman(runtime) && !cs.extra_args.contains("--userns") {
+        a.push("--userns=keep-id".into());
+    }
     match cs.network {
         NetworkMode::Host => a.extend(["--network".into(), "host".into()]),
         NetworkMode::Bridge => a.extend([
@@ -185,7 +199,7 @@ impl ContainerLauncher {
             self.pull().await?;
         }
         progress("Creating the Hermes container");
-        let args = run_args(&self.settings, &self.home, &self.workspace);
+        let args = run_args_for(&self.runtime, &self.settings, &self.home, &self.workspace);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (ok, _, err) = output(&self.runtime, &refs).await?;
         if !ok {
@@ -281,6 +295,9 @@ impl LocalLauncher {
         let mut cmd = std::process::Command::new(&self.hermes_bin);
         cmd.args(["gateway", "run"])
             .env("HERMES_HOME", &self.home)
+            // Hermes 0.21+ allows one multiplexing gateway per OS user and refuses to start beside
+            // the user's own; Crew's gateway serves a separate home, so it gets its own lock dir.
+            .env("HERMES_GATEWAY_LOCK_DIR", self.home.join(".crew-gateway-locks"))
             .env_remove("API_SERVER_ENABLED")
             .env_remove("API_SERVER_KEY")
             .env_remove("API_SERVER_PORT")
@@ -366,6 +383,14 @@ mod tests {
         assert!(s.contains("--add-host host.docker.internal:host-gateway"));
         assert!(s.contains("--memory 4g nousresearch"));
         assert!(!s.contains("--network host"));
+        assert!(!s.contains("--userns"));
+        // Rootless Podman keeps the user's id for the bind mounts (unless the user set a userns).
+        let s = run_args_for("/usr/bin/podman", &cs, Path::new("/d/hermes"), Path::new("/d/ws")).join(" ");
+        assert!(s.contains("--userns=keep-id"));
+        cs.extra_args = "--userns=auto".into();
+        let s = run_args_for("podman", &cs, Path::new("/d/hermes"), Path::new("/d/ws")).join(" ");
+        assert!(!s.contains("keep-id"));
+        assert!(!is_podman("/usr/bin/docker") && is_podman("podman-remote"));
     }
 
     #[test]

@@ -6,11 +6,14 @@
 
 pub mod avatar;
 pub mod bridge;
+pub mod character;
 pub mod config;
 pub mod engine;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod hermes;
+pub mod org;
+pub mod pets;
 pub mod prompt;
 pub mod provider;
 pub mod router;

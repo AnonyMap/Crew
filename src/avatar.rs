@@ -102,11 +102,17 @@ pub struct Avatar {
     pub face: bool,
     /// File name under the avatars folder for an uploaded picture (takes precedence).
     pub image: Option<String>,
+    /// A Hermes/petdex pet (slug under Crew's pets folder), animated by what the bot is doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pet: Option<String>,
+    /// Also install this character as the bot's pet in its Hermes profile.
+    #[serde(default)]
+    pub hermes_pet: bool,
 }
 
 impl Default for Avatar {
     fn default() -> Self {
-        Self { shape: Shape::Circle, color: COLORS[0], face: true, image: None }
+        Self { shape: Shape::Circle, color: COLORS[0], face: true, image: None, pet: None, hermes_pet: false }
     }
 }
 
@@ -114,7 +120,12 @@ impl Avatar {
     /// A deterministic pick for a new bot, so a roster doesn't come out all the same.
     pub fn for_name(name: &str) -> Self {
         let h = name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-        Self { shape: SHAPES[(h as usize) % SHAPES.len()], color: COLORS[((h >> 8) as usize) % COLORS.len()], face: true, image: None }
+        Self {
+            shape: SHAPES[(h as usize) % SHAPES.len()],
+            color: COLORS[((h >> 8) as usize) % COLORS.len()],
+            face: true,
+            ..Self::default()
+        }
     }
     pub fn rgb(&self) -> (u8, u8, u8) {
         (((self.color >> 16) & 0xff) as u8, ((self.color >> 8) & 0xff) as u8, (self.color & 0xff) as u8)

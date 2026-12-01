@@ -10,6 +10,10 @@ use crate::store::{Bot, Chat};
 
 enum RowAction {
     Open,
+    /// Fold or unfold a manager's team in the roster.
+    Fold,
+    ReportsTo(i64),
+    Role(crate::org::Role),
     Rename,
     Pin(bool),
     Section(String),
@@ -69,7 +73,30 @@ impl CrewApp {
         if self.engine.needs_gateway_restart() {
             ui.label(RichText::new("Restart your Hermes gateway so bots get their team tools.").small().color(p.warn));
         }
-        ui.add_space(6.0);
+        // Roster layout: the reporting tree, or user-made sections; and the org chart.
+        let team_view = self.config().ui.team_view;
+        ui.horizontal(|ui| {
+            let mut tv = team_view;
+            if ui.selectable_label(tv, "Team").on_hover_text("Show bots under their managers").clicked() {
+                tv = true;
+            }
+            if ui.selectable_label(!tv, "Sections").on_hover_text("Show bots in your sections").clicked() {
+                tv = false;
+            }
+            if tv != team_view {
+                let _ = self.engine.update_config(|c| c.ui.team_view = tv);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .selectable_label(self.view == View::Org, "Org chart")
+                    .on_hover_text("Who reports to whom; drag to reorganise")
+                    .clicked()
+                {
+                    self.view = View::Org;
+                }
+            });
+        });
+        ui.add_space(4.0);
 
         let bots = self.bots.clone();
         let groups = self.groups.clone();
@@ -81,21 +108,64 @@ impl CrewApp {
                 ui.add_space(20.0);
                 ui.label(RichText::new("No bots yet. Create one with + New, or pick a suggested teammate.").color(p.muted));
             }
-            let top: Vec<&Bot> = visible.iter().copied().filter(|b| b.primary || (b.pinned && b.section.is_empty())).collect();
+            if team_view {
+                let tree: Vec<(usize, Bot)> = {
+                    let org = crate::org::Org::new(&bots);
+                    org.tree().into_iter().filter(|(_, b)| !b.hidden).map(|(d, b)| (d, b.clone())).collect()
+                };
+                // Collapse a manager's team by clicking its fold marker (shared with sections).
+                let mut skip_below: Option<usize> = None;
+                for (depth, b) in &tree {
+                    if let Some(d) = skip_below {
+                        if *depth > d {
+                            continue;
+                        }
+                        skip_below = None;
+                    }
+                    let key = format!("team:{}", b.id);
+                    let has_reports = bots.iter().any(|x| x.reports_to == Some(b.id) && !x.hidden);
+                    let collapsed = self.collapsed_sections.contains(&key);
+                    if let Some(a) = self.bot_row_at(ui, b, (*depth).min(4) as f32 * 14.0, has_reports.then_some(collapsed)) {
+                        if matches!(a, RowAction::Fold) {
+                            if collapsed {
+                                self.collapsed_sections.remove(&key);
+                            } else {
+                                self.collapsed_sections.insert(key);
+                            }
+                        } else {
+                            actions.push((b.id, false, a));
+                        }
+                    }
+                    if has_reports && collapsed {
+                        skip_below = Some(*depth);
+                    }
+                }
+            }
+            let top: Vec<&Bot> = if team_view {
+                vec![]
+            } else {
+                visible.iter().copied().filter(|b| b.primary || (b.pinned && b.section.is_empty())).collect()
+            };
             for b in &top {
                 if let Some(a) = self.bot_row(ui, b) {
                     actions.push((b.id, false, a));
                 }
             }
-            let rest: Vec<&Bot> =
-                visible.iter().copied().filter(|b| !b.primary && !(b.pinned && b.section.is_empty()) && b.section.is_empty()).collect();
+            let rest: Vec<&Bot> = if team_view {
+                vec![]
+            } else {
+                visible.iter().copied().filter(|b| !b.primary && !(b.pinned && b.section.is_empty()) && b.section.is_empty()).collect()
+            };
             for b in &rest {
                 if let Some(a) = self.bot_row(ui, b) {
                     actions.push((b.id, false, a));
                 }
             }
-            let mut sections: Vec<String> =
-                visible.iter().filter(|b| !b.primary && !b.section.is_empty()).map(|b| b.section.clone()).collect();
+            let mut sections: Vec<String> = if team_view {
+                vec![]
+            } else {
+                visible.iter().filter(|b| !b.primary && !b.section.is_empty()).map(|b| b.section.clone()).collect()
+            };
             sections.sort();
             sections.dedup();
             for sec in sections {
@@ -199,7 +269,13 @@ impl CrewApp {
     }
 
     fn bot_row(&mut self, ui: &mut Ui, b: &Bot) -> Option<RowAction> {
+        self.bot_row_at(ui, b, 0.0, None)
+    }
+
+    /// A roster row indented by `indent`; `fold` is Some(collapsed) for managers in the team view.
+    fn bot_row_at(&mut self, ui: &mut Ui, b: &Bot, indent: f32, fold: Option<bool>) -> Option<RowAction> {
         let p = theme::palette(self.dark());
+        let state = self.pet_state(b.id);
         let dm = self.engine.store().dm_chat(b.id).ok()?;
         let selected = self.view == View::Chat(dm.id);
         let unread = self.unread.get(&dm.id).copied().unwrap_or(false);
@@ -207,17 +283,38 @@ impl CrewApp {
         let working = status.starts_with("Working");
         let attention = status.contains("approval") || status == "Needs attention";
         let dir = self.paths.avatars();
+        let mut fold_rect = None;
         let resp = self.row_frame(ui, selected, unread, 50.0, &b.name, |app, ui, rect| {
-            let av = egui::Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(34.0, 34.0));
-            avatar::paint(ui, av, &b.avatar, &mut app.images, &dir);
+            if indent > 0.0 {
+                // A guide line back to the manager.
+                let gx = rect.left() + indent - 6.0;
+                ui.painter().line_segment([pos2(gx, rect.top()), pos2(gx, rect.center().y)], egui::Stroke::new(1.0, p.border));
+                ui.painter().line_segment([pos2(gx, rect.center().y), pos2(gx + 5.0, rect.center().y)], egui::Stroke::new(1.0, p.border));
+            }
+            let av = egui::Rect::from_center_size(pos2(rect.left() + indent + 24.0, rect.center().y), vec2(36.0, 36.0));
+            avatar::paint_state(ui, av, &b.avatar, state, &mut app.images, &dir);
             if working {
                 ui.painter().circle_filled(pos2(av.right() - 2.0, av.bottom() - 2.0), 5.0, p.ok);
             }
-            let x = rect.left() + 48.0;
-            let max_w = rect.width() - 64.0;
+            if let Some(collapsed) = fold {
+                let fr = egui::Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(16.0, 16.0));
+                ui.painter().text(
+                    fr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if collapsed { "›" } else { "–" },
+                    egui::FontId::proportional(14.0),
+                    p.muted,
+                );
+                fold_rect = Some(fr);
+            }
+            let x = rect.left() + indent + 50.0;
+            let max_w = rect.width() - 72.0 - indent;
             let mut name = b.name.clone();
             if b.primary {
                 name = format!("★ {name}");
+            }
+            if b.role == crate::org::Role::Lead {
+                name = format!("{name} · Lead");
             }
             let name_g = one_line(ui, &name, 15.0, p.text, max_w, unread);
             ui.painter().galley(pos2(x, rect.top() + 7.0), name_g, p.text);
@@ -228,7 +325,8 @@ impl CrewApp {
         let resp = resp.on_hover_text(if b.label.is_empty() { b.summary() } else { format!("{} — {}", b.label, b.summary()) });
         let mut action = None;
         if resp.clicked() {
-            action = Some(RowAction::Open);
+            let on_fold = fold_rect.zip(resp.interact_pointer_pos()).is_some_and(|(r, p)| r.expand(4.0).contains(p));
+            action = Some(if on_fold { RowAction::Fold } else { RowAction::Open });
         }
         if resp.double_clicked() {
             action = Some(RowAction::Rename);
@@ -238,6 +336,16 @@ impl CrewApp {
             s.sort();
             s.dedup();
             s
+        };
+        // Who this bot could report to: anyone but itself and its own reports.
+        let managers: Vec<(i64, String)> = {
+            let org = crate::org::Org::new(&self.bots);
+            let below = org.descendants(b.id);
+            org.tree()
+                .into_iter()
+                .filter(|(_, m)| m.id != b.id && !below.contains(&m.id))
+                .map(|(d, m)| (m.id, format!("{}{}", "  ".repeat(d), m.name)))
+                .collect()
         };
         resp.context_menu(|ui| {
             let mut pick = |a: RowAction, ui: &mut Ui| {
@@ -263,8 +371,24 @@ impl CrewApp {
                     pick(RowAction::Section(String::new()), ui);
                 }
             });
-            if !b.primary && ui.button("Make primary bot").clicked() {
+            if !b.primary && ui.button("Make Chief of Staff").on_hover_text("Your primary bot: it coordinates the team").clicked() {
                 pick(RowAction::Primary, ui);
+            }
+            if !b.primary {
+                ui.menu_button("Reports to", |ui| {
+                    for (m, name) in &managers {
+                        if ui.radio(b.reports_to == Some(*m), name).clicked() {
+                            pick(RowAction::ReportsTo(*m), ui);
+                        }
+                    }
+                });
+                ui.menu_button("Role", |ui| {
+                    for r in [crate::org::Role::Lead, crate::org::Role::Specialist] {
+                        if ui.radio(b.role == r, r.label()).on_hover_text(r.duties()).clicked() {
+                            pick(RowAction::Role(r), ui);
+                        }
+                    }
+                });
             }
             if ui.button(if b.hidden { "Show in sidebar" } else { "Hide from sidebar" }).clicked() {
                 pick(RowAction::Hide(!b.hidden), ui);
@@ -377,6 +501,15 @@ impl CrewApp {
                     self.toast(format!("Template saved to {} (no chats, memory or logins).", path.display()));
                 }
                 RowAction::Delete => self.dialog = Some(Dialog::Confirm(Confirm::DeleteBot(id, b.name.clone()))),
+                RowAction::ReportsTo(m) => {
+                    b.reports_to = Some(m);
+                    self.engine.update_bot(&b)?;
+                }
+                RowAction::Role(r) => {
+                    b.role = r;
+                    self.engine.update_bot(&b)?;
+                }
+                RowAction::Fold => {}
             }
             Ok(())
         })();

@@ -46,6 +46,10 @@ impl Paths {
     pub fn avatars(&self) -> PathBuf {
         self.root.join("avatars")
     }
+    /// Hermes-format pets (petdex spritesheets) imported into Crew.
+    pub fn pets(&self) -> PathBuf {
+        self.root.join("pets")
+    }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -205,11 +209,15 @@ pub struct UiSettings {
     pub scale: f32,
     pub show_details: bool,
     pub sidebar_width: f32,
+    /// Animate the bots (off = still pictures).
+    pub animate: bool,
+    /// Sidebar shows the org tree (true) or sections (false).
+    pub team_view: bool,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { theme: ThemePref::Dark, scale: 1.0, show_details: true, sidebar_width: 270.0 }
+        Self { theme: ThemePref::Dark, scale: 1.0, show_details: true, sidebar_width: 270.0, animate: true, team_view: true }
     }
 }
 
@@ -241,6 +249,8 @@ pub struct BotBehaviour {
     pub history_messages: usize,
     /// Desktop notifications (per bot switch in details) through `notify-send`.
     pub desktop_notifications: bool,
+    /// Handoffs follow the org chart (manager, reports, peers); otherwise anyone can message anyone.
+    pub chain_of_command: bool,
 }
 
 impl Default for BotBehaviour {
@@ -253,6 +263,7 @@ impl Default for BotBehaviour {
             model_routing: true,
             history_messages: 40,
             desktop_notifications: true,
+            chain_of_command: true,
         }
     }
 }

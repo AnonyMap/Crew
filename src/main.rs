@@ -33,6 +33,12 @@ enum Cmd {
         job: String,
         #[arg(long)]
         primary: bool,
+        /// chief, lead or specialist (default specialist; chief = --primary).
+        #[arg(long, value_parser = ["chief", "lead", "specialist"])]
+        role: Option<String>,
+        /// Who it reports to (@slug or name; default the Chief of Staff).
+        #[arg(long)]
+        reports_to: Option<String>,
     },
     /// Send a message to a bot (or `#group`) and print the reply.
     Send {
@@ -157,22 +163,33 @@ fn real_main() -> Result<()> {
             if bots.is_empty() {
                 println!("No bots yet. Create one: crew new-bot Chief --primary --job \"Coordinate my other bots\"");
             }
-            for b in bots {
+            // The team as a tree: each bot under its manager.
+            let org = crew::org::Org::new(&bots);
+            for (depth, b) in org.tree() {
+                let name = format!("{}{}", "  ".repeat(depth), b.name);
                 println!(
-                    "{}{:<16} @{:<16} {}",
+                    "{}{:<20} @{:<16} {:<15} {}",
                     if b.primary { "★ " } else { "  " },
-                    b.name,
+                    name,
                     b.slug,
+                    b.role.label(),
                     if b.label.is_empty() { b.summary() } else { b.label.clone() }
                 );
             }
             Ok(())
         }
-        Cmd::NewBot { name, label, job, primary } => {
+        Cmd::NewBot { name, label, job, primary, role, reports_to } => {
             let rt = runtime()?;
             let e = Engine::new(paths, cfg, rt.handle().clone())?;
-            let b = e.create_bot(NewBot { name, label, description: job, primary, ..Default::default() })?;
-            println!("Created {} (@{})", b.name, b.slug);
+            let role = role.map(|r| crew::org::Role::parse(&r));
+            let primary = primary || role == Some(crew::org::Role::Chief);
+            let reports_to = match reports_to {
+                Some(m) => Some(e.store().find_bot(&m)?.ok_or_else(|| anyhow::anyhow!("no bot called {m}"))?.id),
+                None => None,
+            };
+            let b = e.create_bot(NewBot { name, label, description: job, primary, role, reports_to, ..Default::default() })?;
+            let mgr = b.reports_to.and_then(|m| e.store().bot(m).ok()).map(|m| format!(", reporting to {}", m.name)).unwrap_or_default();
+            println!("Created {} (@{}), {}{mgr}", b.name, b.slug, b.role.label());
             Ok(())
         }
         Cmd::Backend { mode, url, key, home, hermes, port, image } => {
@@ -275,7 +292,14 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::RenderIcon { path, size } => {
-            let a = crew::avatar::Avatar { shape: crew::avatar::Shape::Squircle, color: 0x9ab8ff, face: true, image: None };
+            let a = crew::avatar::Avatar {
+                shape: crew::avatar::Shape::Squircle,
+                color: 0x9ab8ff,
+                face: true,
+                image: None,
+                pet: None,
+                hermes_pet: false,
+            };
             let px = crew::avatar::rasterize(&a, size);
             image::save_buffer(&path, &px, size, size, image::ColorType::Rgba8)?;
             println!("wrote {}", path.display());

@@ -54,7 +54,7 @@ fn world(onboarded: bool) -> (World, CrewApp) {
 }
 
 fn harness(app: CrewApp) -> Harness<'static, CrewApp> {
-    Harness::builder().with_size(egui::vec2(1360.0, 900.0)).with_max_steps(80).build_ui_state(|ui, app: &mut CrewApp| app.ui_root(ui), app)
+    Harness::builder().with_size(egui::vec2(1360.0, 1000.0)).with_max_steps(80).build_ui_state(|ui, app: &mut CrewApp| app.ui_root(ui), app)
 }
 
 fn wait(h: &mut Harness<'static, CrewApp>, what: &str, cond: impl Fn(&CrewApp) -> bool) {
@@ -290,4 +290,144 @@ fn sidebar_status_and_context_menu() {
     h.get_by_label("Hide from sidebar").click();
     wait(&mut h, "hidden", |a| a.bots.iter().any(|x| x.id == b.id && x.hidden));
     h.get_by_label_contains("Hidden bots (1)");
+}
+
+fn team(w: &World) -> (crew::store::Bot, crew::store::Bot, crew::store::Bot, crew::store::Bot) {
+    use crew::org::Role;
+    let chief = w.engine.create_bot(NewBot { name: "Chief".into(), primary: true, ..Default::default() }).unwrap();
+    let ops = w.engine.create_bot(NewBot { name: "Ops".into(), role: Some(Role::Lead), ..Default::default() }).unwrap();
+    let ledger = w.engine.create_bot(NewBot { name: "Ledger".into(), reports_to: Some(ops.id), ..Default::default() }).unwrap();
+    let scout = w.engine.create_bot(NewBot { name: "Scout".into(), ..Default::default() }).unwrap();
+    (chief, ops, ledger, scout)
+}
+
+#[test]
+fn org_chart_opens_chats_and_drag_reassigns() {
+    let (w, app) = world(true);
+    let (chief, ops, ledger, scout) = team(&w);
+    let mut h = harness(app);
+    h.run_steps(3);
+    // The sidebar shows the team tree; the org chart shows everyone.
+    h.get_by_label("Org chart").click();
+    h.run_steps(3);
+    assert_eq!(h.state().view, View::Org);
+    for n in ["Chief", "Ops", "Ledger", "Scout"] {
+        h.get_by_label(&format!("Org: {n}"));
+    }
+    // Managers sit above their reports.
+    let y = |h: &Harness<'static, CrewApp>, n: &str| h.get_by_label(&format!("Org: {n}")).rect().center().y;
+    assert!(y(&h, "Chief") < y(&h, "Ops") && y(&h, "Ops") < y(&h, "Ledger"));
+    assert!((y(&h, "Ops") - y(&h, "Scout")).abs() < 1.0);
+    // Drag Ledger onto Scout: Ledger now reports to Scout.
+    let from = h.get_by_label("Org: Ledger").rect().center();
+    let to = h.get_by_label("Org: Scout").rect().center();
+    h.event(egui::Event::PointerMoved(from));
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    for i in 1..=8 {
+        let p = from + (to - from) * (i as f32 / 8.0);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(1);
+    }
+    assert_eq!(h.state().org_drag, Some(ledger.id));
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    wait(&mut h, "reassigned", |a| a.bot(ledger.id).is_some_and(|b| b.reports_to == Some(scout.id)));
+    assert!(h.state().org_drag.is_none());
+    // Clicking a bot opens its chat.
+    h.run_steps(3);
+    h.get_by_label("Org: Ops").click();
+    wait(&mut h, "ops chat", |a| a.current_bot().map(|b| b.id) == Some(ops.id));
+    let _ = chief;
+}
+
+#[test]
+fn details_role_and_manager_pickers() {
+    let (w, app) = world(true);
+    let (_chief, ops, _ledger, scout) = team(&w);
+    let mut h = harness(app);
+    h.state_mut().open_bot(scout.id);
+    h.run_steps(3);
+    h.get_by_label("Choose manager").click();
+    h.run_steps(2);
+    h.get_by_label_contains("  Ops").click();
+    wait(&mut h, "scout under ops", |a| a.bot(scout.id).is_some_and(|b| b.reports_to == Some(ops.id)));
+    h.get_by_label("Choose role").click();
+    h.run_steps(2);
+    h.get_all_by_label("Lead").last().unwrap().click();
+    wait(&mut h, "scout is a lead", |a| a.bot(scout.id).is_some_and(|b| b.role == crew::org::Role::Lead));
+    // Promoting to Chief of Staff makes it the primary bot.
+    h.get_by_label("Choose role").click();
+    h.run_steps(2);
+    h.get_all_by_label("Chief of Staff").last().unwrap().click();
+    wait(&mut h, "scout is chief", |a| a.bot(scout.id).is_some_and(|b| b.primary));
+    let soul = std::fs::read_to_string(w.mock.state.home.as_ref().unwrap().join("profiles/scout/SOUL.md")).unwrap();
+    assert!(soul.contains("Your role: Chief of Staff"), "{soul}");
+}
+
+#[test]
+fn characters_animate_and_show_what_bots_do() {
+    use crew::character::PetState;
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Patch".into(), ..Default::default() }).unwrap();
+    let chat = w.engine.store().dm_chat(b.id).unwrap().id;
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    assert!(h.state().config().ui.animate);
+    // Animating keeps frames coming (~30 fps) without an immediate-repaint loop.
+    let d = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(d > Duration::ZERO && d <= Duration::from_millis(40), "{d:?}");
+    assert_eq!(h.state().pet_state(b.id), PetState::Idle);
+    w.engine.send(chat, "SLOW").unwrap();
+    wait(&mut h, "working pose", |a| matches!(a.pet_state(b.id), PetState::Run | PetState::Review));
+    w.engine.stop_bot(b.id);
+    wait(&mut h, "settled", |a| a.engine.live(b.id).is_none());
+    // An approval makes the character wait for you.
+    w.engine.send(chat, "APPROVE: rm -rf /tmp/x").unwrap();
+    wait(&mut h, "waiting pose", |a| a.pet_state(b.id) == PetState::Waiting);
+    h.get_by_label("Allow once").click();
+    wait(&mut h, "waves when done", |a| a.pet_state(b.id) == PetState::Wave);
+    // Turning animation off stops the frame loop.
+    w.engine.update_config(|c| c.ui.animate = false).unwrap();
+    std::thread::sleep(Duration::from_millis(2300));
+    h.run_steps(3);
+    assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay >= Duration::from_secs(1));
+}
+
+#[test]
+fn hermes_pets_import_pick_and_export() {
+    let (w, app) = world(true);
+    let b = w.engine.create_bot(NewBot { name: "Scout".into(), ..Default::default() }).unwrap();
+    // A petdex pet in the Hermes home (as Hermes would have it).
+    let home = w.mock.state.home.clone().unwrap();
+    let av = crew::avatar::Avatar::for_name("Mochi");
+    crew::pets::export(&av, 7, "mochi", "Mochi", "A test pet", &home.join("pets")).unwrap();
+    let mut h = harness(app);
+    h.state_mut().open_bot(b.id);
+    h.run_steps(3);
+    h.state_mut().dialog = Some(Dialog::Avatar(b.id, crew::gui::AvatarDraft::from(&b.avatar)));
+    h.run_steps(2);
+    h.get_by_label("Hermes pet").click();
+    h.run_steps(2);
+    h.get_by_label("In your Hermes home");
+    h.get_by_label("Import Mochi").click();
+    h.run_steps(3);
+    h.get_by_label("Set avatar").click();
+    wait(&mut h, "pet set", |a| a.bot(b.id).is_some_and(|x| x.avatar.pet.as_deref() == Some("mochi")));
+    assert!(w.engine.inner.paths.pets().join("mochi/pet.json").is_file());
+    // The other way: export the bot's own character as its Hermes pet.
+    let mut x = w.engine.store().bot(b.id).unwrap();
+    x.avatar = crew::avatar::Avatar { pet: None, hermes_pet: true, ..crew::avatar::Avatar::for_name("Scout") };
+    w.engine.update_bot(&x).unwrap();
+    let prof = home.join("profiles/scout");
+    // Rendering the sheet takes a few seconds in a debug build.
+    for _ in 0..1200 {
+        if prof.join("pets/crew-scout/pet.json").is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(prof.join("pets/crew-scout/pet.json").is_file());
+    let cfg = std::fs::read_to_string(prof.join("config.yaml")).unwrap();
+    assert!(cfg.contains("slug: crew-scout"), "{cfg}");
 }

@@ -5,6 +5,7 @@ pub mod avatar;
 mod chat;
 mod details;
 mod dialogs;
+mod org;
 mod settings;
 mod sidebar;
 pub mod theme;
@@ -21,7 +22,7 @@ use crate::config::{Config, Paths, ThemePref};
 use crate::engine::{BackendState, Engine};
 use crate::store::{Bot, BotId, Chat, ChatId, ChatKind, Message};
 
-pub use dialogs::{Dialog, GroupDraft, NewBotDraft};
+pub use dialogs::{AvatarDraft, Dialog, GroupDraft, NewBotDraft};
 pub use settings::Tab;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub enum View {
     Home,
     Chat(ChatId),
     Settings(Tab),
+    /// The org chart: who reports to whom, everyone animated.
+    Org,
     Onboarding,
 }
 
@@ -70,6 +73,7 @@ pub struct CrewApp {
     pub tx: Sender<UiMsg>,
     rx: Receiver<UiMsg>,
     last_rev: u64,
+    last_rev_pets: u64,
     // cached view of the engine, refreshed on change
     pub bots: Vec<Bot>,
     pub groups: Vec<Chat>,
@@ -82,6 +86,11 @@ pub struct CrewApp {
     focused_chat: Option<ChatId>,
     pub collapsed_sections: std::collections::HashSet<String>,
     pub show_hidden: bool,
+    /// Each bot's character state, refreshed a few times a second.
+    pub pet_states: HashMap<BotId, crate::character::PetState>,
+    pet_states_at: Option<Instant>,
+    /// Org chart: the bot being dragged onto a new manager.
+    pub org_drag: Option<BotId>,
 }
 
 pub(crate) fn a11y_label(r: &egui::Response, label: &str) {
@@ -113,6 +122,7 @@ impl CrewApp {
             tx,
             rx,
             last_rev: 0,
+            last_rev_pets: 0,
             bots: vec![],
             groups: vec![],
             status: HashMap::new(),
@@ -124,6 +134,9 @@ impl CrewApp {
             focused_chat: None,
             collapsed_sections: Default::default(),
             show_hidden: false,
+            pet_states: HashMap::new(),
+            pet_states_at: None,
+            org_drag: None,
         };
         app.refresh(true);
         // Open the primary bot's chat if there is one.
@@ -182,6 +195,18 @@ impl CrewApp {
                     self.messages.clear();
                 }
             }
+        }
+    }
+
+    /// What `id`'s character is doing.
+    pub fn pet_state(&self, id: BotId) -> crate::character::PetState {
+        self.pet_states.get(&id).copied().unwrap_or_default()
+    }
+
+    fn refresh_pet_states(&mut self, force: bool) {
+        if force || self.pet_states_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+            self.pet_states = self.engine.pet_states();
+            self.pet_states_at = Some(Instant::now());
         }
     }
 
@@ -312,7 +337,14 @@ impl CrewApp {
         let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         self.engine.inner.focused.store(focused, std::sync::atomic::Ordering::Relaxed);
         self.poll();
+        let rev = self.engine.revision();
         self.refresh(false);
+        self.refresh_pet_states(rev != self.last_rev_pets);
+        self.last_rev_pets = rev;
+        self.images.animate = cfg.ui.animate;
+        if self.images.pets_dir.as_os_str().is_empty() {
+            self.images.pets_dir = self.paths.pets();
+        }
         self.shortcuts(ui);
         // Keep the "viewing" chat in sync (unread markers).
         let viewing = if let View::Chat(c) = self.view { Some(c) } else { None };
@@ -320,8 +352,10 @@ impl CrewApp {
             self.engine.set_viewing(viewing);
             self.focused_chat = viewing;
         }
-        // Live text and timers need frames while bots work.
-        if self.bots.iter().any(|b| self.engine.live(b.id).is_some()) {
+        // Animated characters run at ~30 fps; live text and timers need frames while bots work.
+        if cfg.ui.animate && self.view != View::Onboarding {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.bots.iter().any(|b| self.engine.live(b.id).is_some()) || self.pet_states.values().any(|s| s.busy()) {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         } else {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
@@ -358,6 +392,7 @@ impl CrewApp {
             match self.view {
                 View::Chat(c) => self.chat_view(ui, c),
                 View::Settings(tab) => self.settings_view(ui, tab),
+                View::Org => self.org_view(ui),
                 View::Home | View::Onboarding => self.home_view(ui),
             }
         });
@@ -477,7 +512,14 @@ pub fn run(engine: Engine, rt: Arc<tokio::runtime::Runtime>) -> anyhow::Result<(
     engine.set_notifier(Box::new(desktop_notify));
     let app = CrewApp::new(engine, rt);
     let icon = crate::avatar::rasterize(
-        &crate::avatar::Avatar { shape: crate::avatar::Shape::Squircle, color: 0x9ab8ff, face: true, image: None },
+        &crate::avatar::Avatar {
+            shape: crate::avatar::Shape::Squircle,
+            color: 0x9ab8ff,
+            face: true,
+            image: None,
+            pet: None,
+            hermes_pet: false,
+        },
         64,
     );
     let options = eframe::NativeOptions {

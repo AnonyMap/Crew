@@ -18,6 +18,21 @@ def click(x, y):
     d.sync()
 
 
+def drag(x1, y1, x2, y2, steps=12):
+    xtest.fake_input(d, X.MotionNotify, x=x1, y=y1)
+    d.sync()
+    time.sleep(0.05)
+    xtest.fake_input(d, X.ButtonPress, 1)
+    d.sync()
+    for i in range(1, steps + 1):
+        time.sleep(0.03)
+        xtest.fake_input(d, X.MotionNotify, x=x1 + (x2 - x1) * i // steps, y=y1 + (y2 - y1) * i // steps)
+        d.sync()
+    time.sleep(0.1)
+    xtest.fake_input(d, X.ButtonRelease, 1)
+    d.sync()
+
+
 def focus(title):
     """No window manager under Xvfb, so hand keyboard focus to the window ourselves."""
     def walk(w):
@@ -52,13 +67,16 @@ def key(name, shift=False, mod=None):
     time.sleep(0.02)
 
 
-SPECIAL = {" ": "space", "-": "minus", ".": "period", "/": "slash", ",": "comma", "?": "question", "'": "apostrophe"}
+SPECIAL = {" ": "space", "-": "minus", ".": "period", "/": "slash", ",": "comma", "?": "question", "'": "apostrophe",
+           "{": "bracketleft", "}": "bracketright", '"': "apostrophe", ":": "semicolon", "_": "minus", "@": "2",
+           "$": "4", "!": "1", "[": "bracketleft", "]": "bracketright", "=": "equal", ";": "semicolon"}
+SHIFTED = set('?{}":_@$!')
 
 
 def type_text(s):
     for ch in s:
         if ch in SPECIAL:
-            key(SPECIAL[ch], shift=(ch == "?"))
+            key(SPECIAL[ch], shift=(ch in SHIFTED))
         elif ch.isupper():
             key(ch.lower(), shift=True)
         else:
@@ -73,6 +91,9 @@ if __name__ == "__main__":
         if a == "click":
             click(int(args[i + 1]), int(args[i + 2]))
             i += 3
+        elif a == "drag":
+            drag(*(int(v) for v in args[i + 1:i + 5]))
+            i += 5
         elif a == "type":
             type_text(args[i + 1])
             i += 2

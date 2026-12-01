@@ -129,6 +129,60 @@ fn set_bridge(cfg: &mut Value, url: &str, token: &str, bot: Option<&str>) {
     yaml_set(cfg, "mcp_servers.crew.skip_preflight", Value::Bool(true));
 }
 
+/// Ask the gateway serving `home` to pick up new profiles now (Hermes 0.21+ multiplexers
+/// discover a profile's MCP servers when they start serving it; otherwise that happens on their
+/// next 30 s rescan). Returns false when no gateway answered (older Hermes, not running, or the
+/// socket is in another filesystem namespace); the gateway's own rescan still catches up.
+#[cfg(unix)]
+pub fn rescan_profiles(home: &Path, timeout: std::time::Duration) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    let direct = home.join("gateway.sock");
+    let path = if direct.exists() {
+        direct
+    } else {
+        match std::fs::read_to_string(home.join("gateway.sock.path")) {
+            Ok(t) if !t.trim().is_empty() => std::path::PathBuf::from(t.trim()),
+            _ => return false,
+        }
+    };
+    let Ok(mut sock) = std::os::unix::net::UnixStream::connect(&path) else { return false };
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    if sock.write_all(b"{\"verb\": \"rescan-profiles\", \"id\": 1, \"protocol\": 1}\n").is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    if BufReader::new(sock).read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool)).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+pub fn rescan_profiles(_home: &Path, _timeout: std::time::Duration) -> bool {
+    false
+}
+
+/// Point a profile's Hermes pet at `slug` (or turn Crew's pet off again).
+pub fn set_profile_pet(profile_dir: &Path, slug: Option<&str>) -> Result<()> {
+    let path = profile_dir.join("config.yaml");
+    let mut cfg = read_yaml(&path);
+    let current = yaml_get(&cfg, "display.pet.slug").and_then(Value::as_str).unwrap_or("").to_string();
+    match slug {
+        Some(s) => {
+            yaml_set(&mut cfg, "display.pet.enabled", Value::Bool(true));
+            yaml_set(&mut cfg, "display.pet.slug", key(s));
+        }
+        // Only undo what Crew set; a pet the user picked in Hermes stays.
+        None if current.starts_with("crew-") => {
+            yaml_set(&mut cfg, "display.pet.enabled", Value::Bool(false));
+            yaml_set(&mut cfg, "display.pet.slug", key(""));
+        }
+        None => return Ok(()),
+    }
+    write_yaml(&path, &cfg, "")
+}
+
 /// Does this home's root config declare Crew's bridge at this URL?
 pub fn root_has_bridge(home: &Path, url: &str) -> bool {
     let cfg = read_yaml(&home.join("config.yaml"));
@@ -158,6 +212,7 @@ pub fn soul_md(bot: &Bot) -> String {
         s.push_str(bot.description.trim());
         s.push('\n');
     }
+    s.push_str(&format!("\n## Your role: {}\n\n{}\n", bot.role.label(), bot.role.duties()));
     s.push_str(
         "\n## How you work\n\n\
          - Work like a capable colleague: finish multi-step jobs end to end and report back with evidence (links, file names, what you changed).\n\
@@ -245,6 +300,12 @@ impl HomeWriter {
         // Approval cards wait for you (Hermes's default gives up after 60 s).
         yaml_set(&mut cfg, "approvals.timeout", Value::Number(1800.into()));
         set_bridge(&mut cfg, spec.bridge_url, spec.bridge_token, Some(&bot.slug));
+        // Hermes 0.21+ hides MCP tools behind tool_search/tool_call. The team tools are how a
+        // bot works with its colleagues, so keep them in its toolbox: Crew turns tool search
+        // off in bot profiles unless the user configured it themselves.
+        if !spec.bridge_url.is_empty() && yaml_get(&cfg, "tools.tool_search").is_none() {
+            yaml_set(&mut cfg, "tools.tool_search.enabled", key("off"));
+        }
         write_yaml(
             &path,
             &cfg,
@@ -261,6 +322,7 @@ impl HomeWriter {
         yaml_set(&mut pyaml, "description_auto", Value::Bool(false));
         yaml_set(&mut pyaml, "crew.name", key(&bot.name));
         yaml_set(&mut pyaml, "crew.label", key(&bot.label));
+        yaml_set(&mut pyaml, "crew.role", key(bot.role.as_str()));
         write_yaml(&dir.join("profile.yaml"), &pyaml, "")?;
 
         let env = dir.join(".env");
@@ -470,6 +532,27 @@ mod tests {
         assert_eq!(yaml_get(&cfg, "mcp_servers.crew.headers.X-Crew-Bot").unwrap().as_str(), Some("expenses"));
         assert_eq!(yaml_get(&cfg, "mcp_servers.crew.headers.Authorization").unwrap().as_str(), Some("Bearer tok"));
         assert_eq!(yaml_get(&cfg, "approvals.timeout").unwrap().as_u64(), Some(1800));
+        // Team tools stay in the toolbox on Hermes 0.21+ (no tool_search deferral)…
+        assert_eq!(yaml_get(&cfg, "tools.tool_search.enabled").unwrap().as_str(), Some("off"));
+        // …unless the user configured tool search themselves.
+        let mut c2 = cfg.clone();
+        yaml_set(&mut c2, "tools.tool_search.enabled", key("on"));
+        write_yaml(&d.join("config.yaml"), &c2, "").unwrap();
+        w.write_profile(&b, &spec).unwrap();
+        assert_eq!(yaml_get(&read_yaml(&d.join("config.yaml")), "tools.tool_search.enabled").unwrap().as_str(), Some("on"));
+        // The pet switch only undoes Crew's own pet.
+        set_profile_pet(&d, Some("crew-expenses")).unwrap();
+        assert_eq!(yaml_get(&read_yaml(&d.join("config.yaml")), "display.pet.slug").unwrap().as_str(), Some("crew-expenses"));
+        set_profile_pet(&d, None).unwrap();
+        assert_eq!(yaml_get(&read_yaml(&d.join("config.yaml")), "display.pet.enabled").unwrap().as_bool(), Some(false));
+        let mut c3 = read_yaml(&d.join("config.yaml"));
+        yaml_set(&mut c3, "display.pet.slug", key("boba"));
+        yaml_set(&mut c3, "display.pet.enabled", Value::Bool(true));
+        write_yaml(&d.join("config.yaml"), &c3, "").unwrap();
+        set_profile_pet(&d, None).unwrap();
+        assert_eq!(yaml_get(&read_yaml(&d.join("config.yaml")), "display.pet.slug").unwrap().as_str(), Some("boba"));
+        // No gateway listening: rescanning is a no-op.
+        assert!(!rescan_profiles(dir.path(), std::time::Duration::from_millis(200)));
         let soul = std::fs::read_to_string(d.join("SOUL.md")).unwrap();
         assert!(soul.contains("You are Expenses, Finance"));
         assert!(soul.contains("Track receipts"));

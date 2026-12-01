@@ -27,6 +27,7 @@ use crate::config::{BackendMode, Config, Paths};
 use crate::hermes::home::{GatewaySpec, HomeWriter, ProfileSpec};
 use crate::hermes::launcher::{CONTAINER_WORKSPACE, ContainerLauncher, LocalLauncher, wait_healthy};
 use crate::hermes::{HermesClient, HermesError, RunEvent, RunRequest};
+use crate::org::{Org, Role};
 use crate::prompt::{self, Channel, PromptCtx};
 use crate::router;
 use crate::rules::{self, Decision};
@@ -45,12 +46,31 @@ const HISTORY_CHARS: usize = 60_000;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnKind {
     User,
-    Group { hops: u32 },
-    Handoff { id: i64, from: BotId },
-    HandoffResult { id: i64, from: BotId },
-    Routine { routine: i64, run: i64 },
+    Group {
+        hops: u32,
+    },
+    Handoff {
+        id: i64,
+        from: BotId,
+    },
+    /// A report escalated something to its manager; the answer goes back to it.
+    Escalation {
+        id: i64,
+        from: BotId,
+    },
+    HandoffResult {
+        id: i64,
+        from: BotId,
+    },
+    Routine {
+        routine: i64,
+        run: i64,
+    },
     CheckIn,
-    Nudge { id: i64, from: BotId },
+    Nudge {
+        id: i64,
+        from: BotId,
+    },
 }
 
 pub struct Turn {
@@ -132,6 +152,10 @@ pub struct Inner {
     last_checkin: Mutex<Option<chrono::NaiveDate>>,
     notifier: Mutex<Option<Notifier>>,
     on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The last turn's outcome per bot, for the characters' "done / celebrating / failed" beats.
+    moods: Mutex<HashMap<BotId, (Mood, Instant)>>,
+    /// Profiles a running gateway was just asked to start serving.
+    warming: Mutex<HashMap<String, Instant>>,
     /// Recent `tool.started` events for Crew's bridge tools, to tell which bot is calling
     /// (Hermes shares one MCP connection between all profiles).
     crew_calls: Mutex<Vec<CrewCall>>,
@@ -140,6 +164,13 @@ pub struct Inner {
     /// The gateway needs a restart before bots get the team tools.
     restart_hint: Mutex<bool>,
     pub rt: tokio::runtime::Handle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mood {
+    Done,
+    Celebrate,
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +215,8 @@ impl Engine {
                 last_checkin: Mutex::new(None),
                 notifier: Mutex::new(None),
                 on_change: Mutex::new(None),
+                moods: Mutex::new(HashMap::new()),
+                warming: Mutex::new(HashMap::new()),
                 crew_calls: Mutex::new(vec![]),
                 bridge_seen: Mutex::new(None),
                 restart_hint: Mutex::new(false),
@@ -292,7 +325,24 @@ impl Engine {
             approvals_mode: if cfg.behaviour.auto_review { "smart" } else { "off" },
             profile_key: self.inner.profile_keys.load(Ordering::Relaxed).then_some(key.as_str()),
         };
-        w.write_profile(bot, &spec)?;
+        let dir = w.write_profile(bot, &spec)?;
+        crate::hermes::home::set_profile_pet(&dir, bot.avatar.hermes_pet.then(|| format!("crew-{}", bot.slug)).as_deref())?;
+        if bot.avatar.hermes_pet {
+            // Rendering 54 frames takes a moment: do it off the caller's thread, once per look.
+            let (avatar, slug, name, desc) = (bot.avatar.clone(), format!("crew-{}", bot.slug), bot.name.clone(), bot.summary());
+            let pets_dir = dir.join("pets");
+            let seed = crate::character::seed_for(&bot.name);
+            std::thread::spawn(move || {
+                let stamp = format!("{:?}{seed}", avatar);
+                let marker = pets_dir.join(&slug).join(".crew-avatar");
+                if std::fs::read_to_string(&marker).ok().as_deref() == Some(stamp.as_str()) {
+                    return;
+                }
+                if crate::pets::export(&avatar, seed, &slug, &name, &desc, &pets_dir).is_ok() {
+                    let _ = std::fs::write(marker, stamp);
+                }
+            });
+        }
         Ok(())
     }
 
@@ -416,11 +466,58 @@ impl Engine {
     pub fn create_bot(&self, nb: NewBot) -> Result<Bot> {
         let b = self.store().create_bot(nb)?;
         self.write_profile(&b)?;
+        self.announce_new_profile(&b);
         self.bump();
         Ok(b)
     }
 
+    /// Tell a running gateway about a new bot's profile so its team tools are there for its first
+    /// turn (Hermes 0.21+ discovers a profile's MCP servers when it starts serving the profile).
+    fn announce_new_profile(&self, b: &Bot) {
+        let Some(home) = self.config().hermes_home(&self.inner.paths) else { return };
+        if !matches!(self.backend_state(), BackendState::Ready) {
+            return; // it'll be served from the gateway's start
+        }
+        let profile = b.profile().to_string();
+        self.inner.warming.lock().unwrap().insert(profile.clone(), Instant::now());
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let answered = crate::hermes::home::rescan_profiles(&home, Duration::from_secs(8));
+            let _ = answered;
+            me.inner.warming.lock().unwrap().remove(&profile);
+        });
+    }
+
+    /// Wait (briefly) for a just-announced profile to be served.
+    async fn wait_warm(&self, profile: &str) {
+        for _ in 0..90 {
+            let pending = self.inner.warming.lock().unwrap().get(profile).is_some_and(|t| t.elapsed() < Duration::from_secs(9));
+            if !pending {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub fn update_bot(&self, b: &Bot) -> Result<()> {
+        {
+            let bots = self.store().bots()?;
+            let org = Org::new(&bots);
+            if let Err(e) = org.check_manager(b.id, b.reports_to) {
+                bail!("{e}");
+            }
+        }
+        if b.role == Role::Chief && !b.primary {
+            // Making a bot Chief of Staff makes it the primary bot.
+            self.store().set_primary(b.id)?;
+            let mut nb = b.clone();
+            nb.primary = true;
+            nb.reports_to = None;
+            self.store().update_bot(&nb)?;
+            self.write_all_profiles()?;
+            self.bump();
+            return Ok(());
+        }
         self.store().update_bot(b)?;
         let fresh = self.store().bot(b.id)?;
         if fresh.profile() != "default" {
@@ -703,6 +800,7 @@ impl Engine {
                 members: chat.members.iter().filter(|m| **m != turn.bot).map(|m| name(*m)).collect(),
             },
             TurnKind::Handoff { id, from } => Channel::Handoff { from: name(*from), handoff_id: *id },
+            TurnKind::Escalation { id, from } => Channel::Escalation { from: name(*from), handoff_id: *id },
             TurnKind::HandoffResult { id, from } => Channel::HandoffResult { from: name(*from), handoff_id: *id },
             TurnKind::Routine { routine, .. } => Channel::Routine { name: s.routine(*routine).map(|r| r.name).unwrap_or_default() },
             TurnKind::CheckIn => Channel::CheckIn,
@@ -734,6 +832,7 @@ impl Engine {
             timezone: if cfg.about.timezone.is_empty() { "" } else { &cfg.about.timezone },
             now_local: prompt::local_now(tz, Utc::now()),
             bridge: self.per_bot_profiles() && bot.profile() != "default",
+            chain: cfg.behaviour.chain_of_command,
         };
         let instructions = prompt::instructions(&ctx);
         let profile = self.profile_for(&bot);
@@ -745,6 +844,7 @@ impl Engine {
             session_key: Some(prompt::session_key(&bot)),
         };
 
+        self.wait_warm(&profile).await;
         let run_id = match self.start_run_with_recovery(&bot, &profile, &req).await {
             Ok(id) => id,
             Err(e) => {
@@ -767,17 +867,31 @@ impl Engine {
             l.kind_label = match &turn.kind {
                 TurnKind::Routine { .. } => "routine".into(),
                 TurnKind::Handoff { .. } | TurnKind::Nudge { .. } => "handoff".into(),
+                TurnKind::Escalation { .. } => "escalation".into(),
                 TurnKind::HandoffResult { .. } => "follow-up".into(),
                 TurnKind::CheckIn => "check-in".into(),
                 _ => "reply".into(),
             };
-            if let TurnKind::Handoff { from, .. } = turn.kind {
+            if let TurnKind::Handoff { from, .. } | TurnKind::Escalation { from, .. } = turn.kind {
                 l.handoff_from = Some(from);
             }
         }
         self.emit(EngineEvent::RunStarted { bot: bot.id, run_id: run_id.clone() });
 
         let outcome = self.follow_run(&bot, &profile, &run_id, chat.id, turn.background()).await;
+        {
+            // What the bot's character shows for the next few seconds.
+            let mood = match (&outcome, &turn.kind) {
+                (Err(_), _) => Some(Mood::Failed),
+                (Ok(t), _) if t.trim().is_empty() => None,
+                (Ok(_), TurnKind::Handoff { .. } | TurnKind::Escalation { .. } | TurnKind::Routine { .. }) => Some(Mood::Celebrate),
+                (Ok(_), _) => Some(Mood::Done),
+            };
+            match mood {
+                Some(m) => self.inner.moods.lock().unwrap().insert(bot.id, (m, Instant::now())),
+                None => self.inner.moods.lock().unwrap().remove(&bot.id),
+            };
+        }
         let reply = match &outcome {
             Ok(t) => t.trim().to_string(),
             Err(_) => String::new(),
@@ -804,7 +918,20 @@ impl Engine {
                     if let Ok(Some(target)) = target
                         && target.id != bot.id
                     {
-                        let _ = self.handoff(bot.id, target.id, &task, chat.id);
+                        match self.check_contact(bot.id, target.id) {
+                            Ok(()) => {
+                                let _ = self.handoff(bot.id, target.id, &task, chat.id);
+                            }
+                            Err(e) => {
+                                let _ = self.add(
+                                    chat.id,
+                                    Author::System,
+                                    MsgKind::Notice,
+                                    &format!("Handoff to {} not sent: {e:#}", target.name),
+                                    json!({}),
+                                );
+                            }
+                        }
                     }
                 }
                 // Bots mentioning group members wake them (bounded).
@@ -987,7 +1114,7 @@ impl Engine {
 
     async fn finish_kind(&self, turn: &Turn, bot: &Bot, outcome: std::result::Result<String, String>) {
         match &turn.kind {
-            TurnKind::Handoff { id, from } | TurnKind::Nudge { id, from } => {
+            TurnKind::Handoff { id, from } | TurnKind::Nudge { id, from } | TurnKind::Escalation { id, from } => {
                 let (status, result) = match &outcome {
                     Ok(t) if !t.trim().is_empty() => (HandoffStatus::Answered, t.trim().to_string()),
                     Ok(_) => (HandoffStatus::Failed, "(no answer)".to_string()),
@@ -1001,13 +1128,14 @@ impl Engine {
                 let sync_waiter = self.inner.waiters.lock().unwrap().remove(id);
                 let short: String = result.chars().take(4000).collect();
                 let label = if status == HandoffStatus::Answered { "answered" } else { "couldn't finish" };
+                let noun = if matches!(turn.kind, TurnKind::Escalation { .. }) { "escalation" } else { "handoff" };
                 let card = self
                     .add(
                         h.origin_chat,
                         Author::Bot(bot.id),
                         MsgKind::Handoff,
-                        &format!("{} {label} handoff #{id}: {short}", bot.name),
-                        json!({"handoff": id, "from": from, "to": bot.id, "status": label}),
+                        &format!("{} {label} {noun} #{id}: {short}", bot.name),
+                        json!({"handoff": id, "from": from, "to": bot.id, "status": label, "escalation": noun == "escalation"}),
                     )
                     .ok()
                     .map(|m| m.id);
@@ -1019,7 +1147,7 @@ impl Engine {
                         Turn {
                             bot: *from,
                             chat: h.origin_chat,
-                            input: format!("{} answered handoff #{id} (\"{}\"):\n\n{result}", bot.name, h.task),
+                            input: format!("{} answered {noun} #{id} (\"{}\"):\n\n{result}", bot.name, h.task),
                             kind: TurnKind::HandoffResult { id: *id, from: bot.id },
                             before: card,
                             done: None,
@@ -1238,6 +1366,96 @@ impl Engine {
     // ------------------------------------------------------------ handoffs
 
     /// Bot `from` hands `task` to bot `to`. The answer comes back to `origin_chat`.
+    /// Enforce the chain of command for a handoff a bot starts.
+    pub fn check_contact(&self, from: BotId, to: BotId) -> Result<()> {
+        let bots = self.store().bots()?;
+        Org::new(&bots).can_contact(from, to, self.config().behaviour.chain_of_command).map_err(|e| anyhow!(e))
+    }
+
+    /// A bot escalates to its manager (the Chief escalates to the user).
+    pub fn escalate(&self, from: BotId, issue: &str, origin_chat: ChatId) -> Result<String> {
+        let (bot, manager) = {
+            let bots = self.store().bots()?;
+            let org = Org::new(&bots);
+            (org.get(from).cloned().context("unknown bot")?, org.manager(from).cloned())
+        };
+        match manager {
+            None => {
+                let dm = self.store().dm_chat(from)?;
+                self.add(dm.id, Author::Bot(from), MsgKind::Text, issue, json!({"attention": true, "escalation": true}))?;
+                self.notify(&bot, issue);
+                Ok("You're at the top: this went to the user, who'll answer in your chat.".into())
+            }
+            Some(m) => {
+                let h = self.store().create_handoff(from, m.id, issue, origin_chat)?;
+                self.add(
+                    origin_chat,
+                    Author::Bot(from),
+                    MsgKind::Handoff,
+                    &format!("Escalated to {} (#{}): {issue}", m.name, h.id),
+                    json!({"handoff": h.id, "from": from, "to": m.id, "status": "sent", "escalation": true}),
+                )?;
+                let target_chat = self.store().dm_chat(m.id)?;
+                let msg = self.add(
+                    target_chat.id,
+                    Author::Bot(from),
+                    MsgKind::Handoff,
+                    &format!("Escalation from {} (#{}): {issue}", bot.name, h.id),
+                    json!({"handoff": h.id, "from": from, "to": m.id, "status": "received", "escalation": true}),
+                )?;
+                self.enqueue(
+                    Turn {
+                        bot: m.id,
+                        chat: target_chat.id,
+                        input: issue.to_string(),
+                        kind: TurnKind::Escalation { id: h.id, from },
+                        before: Some(msg.id),
+                        done: None,
+                    },
+                    false,
+                );
+                Ok(format!("Escalated to {} (#{}). Their answer will come back to you here.", m.name, h.id))
+            }
+        }
+    }
+
+    /// What a bot's character should show right now.
+    pub fn pet_state(&self, bot: BotId) -> crate::character::PetState {
+        self.pet_states().get(&bot).copied().unwrap_or_default()
+    }
+
+    /// Every bot's character state, in one pass (the GUI asks for this each frame).
+    pub fn pet_states(&self) -> HashMap<BotId, crate::character::PetState> {
+        use crate::character::{Signals, derive_state};
+        let asleep = !matches!(self.backend_state(), BackendState::Ready);
+        let waiting: HashSet<BotId> = self
+            .store()
+            .pending_approvals(None)
+            .map(|v| v.iter().filter_map(|m| m.meta.get("bot").and_then(Value::as_i64)).collect())
+            .unwrap_or_default();
+        let live =
+            self.inner.live.lock().unwrap().iter().map(|(b, l)| (*b, (l.tool.is_some(), l.text.is_empty()))).collect::<HashMap<_, _>>();
+        let moods = self.inner.moods.lock().unwrap().clone();
+        let bots = self.store().bots().unwrap_or_default();
+        bots.iter()
+            .map(|b| {
+                let l = live.get(&b.id).copied();
+                let recent = |m: Mood, secs: f32| moods.get(&b.id).is_some_and(|(x, at)| *x == m && at.elapsed().as_secs_f32() < secs);
+                let st = derive_state(Signals {
+                    asleep,
+                    error: l.is_none() && recent(Mood::Failed, 4.0),
+                    celebrate: l.is_none() && recent(Mood::Celebrate, 2.6),
+                    just_completed: l.is_none() && recent(Mood::Done, 2.2),
+                    awaiting_input: waiting.contains(&b.id),
+                    tool_running: l.is_some_and(|(tool, _)| tool),
+                    reasoning: l.is_some_and(|(tool, empty)| !tool && empty),
+                    busy: l.is_some(),
+                });
+                (b.id, st)
+            })
+            .collect()
+    }
+
     pub fn handoff(&self, from: BotId, to: BotId, task: &str, origin_chat: ChatId) -> Result<i64> {
         if from == to {
             bail!("a bot can't hand work to itself");

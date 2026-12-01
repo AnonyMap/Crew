@@ -54,7 +54,7 @@ fn t(name: &str, label: &str, shape: Shape, color: u32, description: &str, routi
         name: name.into(),
         label: label.into(),
         description: description.into(),
-        avatar: Avatar { shape, color, face: true, image: None },
+        avatar: Avatar { shape, color, face: true, image: None, pet: None, hermes_pet: false },
         routines: routines
             .iter()
             .map(|(n, s, i)| RoutineTemplate { name: (*n).into(), schedule: (*s).into(), instruction: (*i).into() })

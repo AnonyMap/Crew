@@ -2,14 +2,15 @@
 
 A Grok-Bot-style team of always-on AI teammates, built on **Hermes Agent**. One AppImage, written in Rust.
 
-Each bot is a named teammate with one job, its own memory and its own chat. A primary bot (your chief of
-staff) coordinates the others; bots hand work to each other, talk in group chats, run routines on a
-schedule or a webhook, and come back to you only for approvals and judgment calls.
+Each bot is a named, animated teammate with one job, its own memory and its own chat. The team has an org
+chart: a **Chief of Staff** at the top, **Leads** who run an area, and **Specialists** who do the work.
+Bots hand work along the chain of command, escalate what's above them, talk in group chats, run routines
+on a schedule or a webhook, and come back to you only for approvals and judgment calls.
 
 ```bash
-chmod +x Crew-0.1.0-x86_64.AppImage
-./Crew-0.1.0-x86_64.AppImage                        # desktop app (first run walks you through setup)
-./Crew-0.1.0-x86_64.AppImage send chief "Plan my week"   # terminal
+chmod +x Crew-0.2.0-x86_64.AppImage
+./Crew-0.2.0-x86_64.AppImage                        # desktop app (first run walks you through setup)
+./Crew-0.2.0-x86_64.AppImage send chief "Plan my week"   # terminal
 ```
 
 Needs glibc 2.31+ (Ubuntu 20.04, Debian 11, Fedora 32 and later). Without FUSE, run it with
@@ -27,14 +28,24 @@ Hermes is normally one agent you talk to. Grok Bot is a *team*. Crew gets there 
 | Messaging a bot; watching it work | Hermes **Runs API** (`/v1/runs` + SSE events): live text, tool activity, approvals, stop. Crew sends its transcript as `conversation_history`, a stable `session_id` per conversation, `X-Hermes-Session-Key` per bot, and the team context as `instructions` (layered on top of SOUL.md, memory and skills) |
 | Bots message each other, hand off work, create routines and bots | **Crew's MCP bridge**: an MCP server Hermes loads as `mcp_servers.crew`, giving every bot `message_bot`, `ask_bot`, `list_bots`, `notify_user`, `remember_shared_fact`, `create/update/delete/list_routine` and `create_bot`. Hermes 0.19 loads MCP servers once from the root config and shares one connection across profiles, so the bridge works out which bot is calling from the run that just reported starting that tool. Fallback without the bridge: a line `HANDOFF @bot: task` |
 | Approval cards, Allow once / Always allow / Deny, Auto-review and custom rules | Hermes approvals (`approval.request` events, `/v1/runs/{id}/approval`); Auto-review on = Hermes `approvals.mode: smart` (model-reviewed), off = `off`. Crew's rules answer what they cover (Ask first wins), "Always allow" saves a narrow rule instead of granting Hermes a permanent pattern |
+| Bots on a team with roles | Crew's org chart (Chief of Staff, Lead, Specialist; who reports to whom) goes into each bot's `SOUL.md` and per-turn instructions, and the bridge enforces it: `message_bot`/`ask_bot` reach your manager, your reports and teammates under the same manager (Leads reach their whole team, the Chief anyone); anything else is refused with who to ask. `escalate` sends a decision up to the manager (the Chief escalates to you) and the answer comes back; `set_reporting` lets the Chief (or a Lead, within its team) reorganise |
+| Cute animated bots | Crew's characters animate from what Hermes reports (thinking, running a tool, waiting on you, done, failed, asleep), following Hermes's own pet states. A bot can also **be** a Hermes pet: Crew renders its character as a petdex spritesheet into the bot's profile (`pets/crew-<slug>/`, `display.pet`), so it animates in Hermes's CLI/TUI too; petdex pets you have in Hermes can be imported and used as bot pictures |
 | A shared cloud computer | All profiles share one working directory (`/workspace` in the container) |
 | Memory per bot, a few facts shared by all | Hermes `MEMORY.md`/`USER.md` per profile (view, add, forget in the Memory tab) + Crew's shared facts sent to every bot |
 
 ## Features
 
+* **Team and hierarchy**: the roster shows bots under their managers (fold a team away) or in your own
+  sections; an **Org chart** view with every bot animated, click to open, drag a bot onto its new manager,
+  right-click for its role. Role and Reports-to in the details pane and the New bot dialog; making a bot
+  Chief of Staff makes it the primary bot and the old Chief a Lead. Chain of command can be switched off.
+* **Animated characters**: every bot breathes and blinks; bounces while running a tool, tilts while thinking,
+  wiggles with a "!" while waiting on your approval, waves when it finishes, jumps after a handoff, droops
+  when a run fails and sleeps while Hermes is down. Preview each animation in the Picture dialog; turn
+  animation off in Settings. Pictures can be a character, a Hermes (petdex) pet, or an uploaded image.
 * **Roster**: primary bot (★), pinned bots, sections, hidden bots, live status lines ("Working · terminal",
-  "1 waiting on your approval", unread), right-click menu (rename, pin, move to section, make primary,
-  hide, mark unread, duplicate, share as template, delete), up to 50 bots and groups.
+  "1 waiting on your approval", unread), right-click menu (rename, pin, move to section, make Chief of
+  Staff, reports to, role, hide, mark unread, duplicate, share as template, delete), up to 50 bots and groups.
 * **Bots**: name, label, job (SOUL.md), picture (8 shapes × 12 colours with an optional face, or an uploaded
   image), per-bot model override, notifications. Six suggested teammates (Chief, Inbox, Ledger, Scout, Patch,
   Beacon) and JSON templates that carry identity, job and routines, never chats, memory or logins.
@@ -44,6 +55,8 @@ Hermes is normally one agent you talk to. Grok Bot is a *team*. Crew gets there 
 * **Group chats** (2–6 bots): `@bot` asks one, several mentions ask several, `@everyone` asks all; unaddressed
   messages are routed by a small model call over the roster (or by matching jobs), and bots that have
   nothing to add answer `PASS`, which is hidden. Bots that mention a teammate wake it (bounded).
+* **Escalations**: `escalate` sends a problem up to the bot's manager and the answer comes back to it;
+  the Chief of Staff escalates to you (a highlighted message in its chat).
 * **Handoffs**: asynchronous `message_bot` (the answer comes back and the asker gets a follow-up turn),
   synchronous `ask_bot` (with cycle detection), nudges for stalled handoffs, a Handoffs tab.
 * **Routines**: plain-language schedules ("weekdays at 8:30", "every 2 hours", "mondays at 9am"), cron lines
@@ -65,7 +78,10 @@ Hermes is normally one agent you talk to. Grok Bot is a *team*. Crew gets there 
 * **Any OpenAI-compatible provider**: presets for DeepInfra, OpenRouter, OpenAI, Together, Groq, Fireworks,
   Ollama, LM Studio, llama.cpp and vLLM; Test connection; model list (DeepInfra's non-chat models filtered).
   Written into Hermes as a `custom` provider for every bot.
-* **Terminal**: `crew doctor`, `crew bots`, `crew new-bot`, `crew send <bot|#group> <message> [--yes]`,
+* **Hermes 0.19 to 0.21**: Crew keeps the team tools out of Hermes 0.21's tool search (so bots see them
+  directly), asks a running 0.21 gateway to serve a new bot's profile at once, and gives its managed
+  gateway its own lock directory so it runs beside a gateway you already have.
+* **Terminal**: `crew doctor`, `crew bots` (as a tree), `crew new-bot [--role lead] [--reports-to ops]`, `crew send <bot|#group> <message> [--yes]`,
   `crew backend container|local|existing …`, `crew provider <url> <model> --key … --test`,
   `crew hermes up|down|status|logs`, `crew routines <bot> [--run NAME]`, `crew serve` (headless).
 
@@ -80,11 +96,11 @@ SMOKE_HERMES=$(which hermes) SMOKE_IMAGE=nousresearch/hermes-agent:latest packag
 ```
 
 Data lives in `~/.local/share/crew` (or `CREW_HOME`): `config.toml` (0600), `crew.db`, `hermes/` (the
-managed HERMES_HOME), `workspace/` (the shared computer) and `avatars/`.
+managed HERMES_HOME), `workspace/` (the shared computer), `avatars/` and `pets/` (imported Hermes pets).
 
 ## Not yet
 
 Grok Bot's hosted pieces have no Hermes equivalent here: Vault and secure forms, connected apps and the
 plugin marketplace (Hermes MCP servers and skills cover part of it), voice chat, the bot email address,
 pages, image/video generation, phone calls, team bots, X/Slack presence, and teaching a task by
-demonstration. Character-style "cute bot" avatars are the next step (see PLAN.md).
+demonstration. Grok's illustrated mascots aren't copied; Crew's characters are its own (see PLAN.md).

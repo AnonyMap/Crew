@@ -8,6 +8,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::hermes::HistoryItem;
+use crate::org::{Org, Role};
 use crate::store::{Author, Bot, BotId, Message, MsgKind};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +16,7 @@ pub enum Channel {
     Dm,
     Group { title: String, members: Vec<String> },
     Handoff { from: String, handoff_id: i64 },
+    Escalation { from: String, handoff_id: i64 },
     HandoffResult { from: String, handoff_id: i64 },
     Routine { name: String },
     CheckIn,
@@ -31,6 +33,8 @@ pub struct PromptCtx<'a> {
     pub now_local: String,
     /// The MCP bridge is wired into this bot's profile.
     pub bridge: bool,
+    /// Handoffs follow the org chart.
+    pub chain: bool,
 }
 
 pub fn instructions(c: &PromptCtx) -> String {
@@ -42,11 +46,13 @@ pub fn instructions(c: &PromptCtx) -> String {
         b.slug,
         if b.label.is_empty() { String::new() } else { format!(", {}", b.label) }
     ));
+    let org = Org::new(c.roster);
+    s.push_str(&format!(" Your role: {}.", b.role.label()));
     if b.primary {
-        s.push_str(
-            " You are the user's PRIMARY bot, their chief of staff: their main point of contact. You coordinate the other bots, pass specialised work to the bot that owns it, and check in on your own when something needs the user's attention. Offer before acting on anything nobody asked for.",
-        );
+        s.push_str(" You are the user's primary bot. Offer before acting on anything nobody asked for.");
     }
+    s.push('\n');
+    s.push_str(b.role.duties());
     s.push_str("\n\n");
 
     let others: Vec<&Bot> = c.roster.iter().filter(|o| o.id != b.id).collect();
@@ -57,14 +63,29 @@ pub fn instructions(c: &PromptCtx) -> String {
         }
         s.push_str("\n\n");
     } else {
-        s.push_str("Your teammates (each owns one job and keeps their own memory):\n");
-        for o in &others {
+        match org.manager(b.id) {
+            Some(m) => s.push_str(&format!("You report to {} (@{}, {}).\n", m.name, m.slug, m.role.label())),
+            None if b.role != Role::Chief => s.push_str("You report to nobody yet: the user directs you.\n"),
+            None => {}
+        }
+        let reports = org.reports(b.id);
+        if !reports.is_empty() {
             s.push_str(&format!(
-                "- {} (@{}){}: {}\n",
-                o.name,
-                o.slug,
-                if o.primary { ", primary" } else { "" },
-                if o.summary().is_empty() { o.label.clone() } else { o.summary() }
+                "Your direct reports: {}.\n",
+                reports.iter().map(|r| format!("{} (@{})", r.name, r.slug)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        s.push_str("\nThe team (indented under their manager; each owns one job and keeps their own memory):\n");
+        for (depth, o) in org.tree() {
+            let me = if o.id == b.id { " ← you" } else { "" };
+            let job = if o.summary().is_empty() { o.label.clone() } else { o.summary() };
+            s.push_str(&format!("{}- {} (@{}), {}: {}{me}\n", "  ".repeat(depth), o.name, o.slug, o.role.label(), job));
+        }
+        if c.chain && b.role != Role::Chief {
+            let reach: Vec<String> = org.contacts(b.id, true).iter().map(|x| format!("@{}", x.slug)).collect();
+            s.push_str(&format!(
+                "\nHandoffs follow the chain of command: you can message {}. For anyone else, or a decision above your role, use `escalate` to your manager.\n",
+                if reach.is_empty() { "nobody yet".to_string() } else { reach.join(", ") }
             ));
         }
         if c.bridge {
@@ -89,6 +110,9 @@ pub fn instructions(c: &PromptCtx) -> String {
         )),
         Channel::Handoff { from, handoff_id } => s.push_str(&format!(
             "Channel: a handoff (#{handoff_id}) from your teammate {from}. Do the task, then reply with the result: it is sent back to {from} automatically. If you're blocked or it isn't your job, say so plainly.\n"
+        )),
+        Channel::Escalation { from, handoff_id } => s.push_str(&format!(
+            "Channel: {from} escalated something to you (#{handoff_id}). Decide it if it's within your role, route it to the right person, or escalate it further up. Your reply goes back to {from} automatically.\n"
         )),
         Channel::HandoffResult { from, handoff_id } => s.push_str(&format!(
             "Channel: {from} answered handoff #{handoff_id} you made. Continue the work you handed off (tell the user what came back if they're waiting), or reply PASS if nothing more is needed.\n"
@@ -239,20 +263,25 @@ mod tests {
             timezone: "America/New_York",
             now_local: "Monday".into(),
             bridge: true,
+            chain: true,
         };
         let s = instructions(&ctx);
-        assert!(s.contains("PRIMARY bot"));
-        assert!(s.contains("- Expenses (@expenses): Receipts."));
+        assert!(s.contains("Your role: Chief of Staff. You are the user's primary bot"));
+        assert!(s.contains("You are the Chief of Staff"));
+        assert!(s.contains("  - Expenses (@expenses), Specialist: Receipts."), "{s}");
+        assert!(s.contains("Your direct reports: Expenses (@expenses)"));
         assert!(s.contains("message_bot"));
         assert!(s.contains("Name: Sam"));
         assert!(s.contains("Prefers short replies"));
         let ctx2 =
             PromptCtx { bot: &b[1], bridge: false, channel: Channel::Group { title: "Team".into(), members: vec!["Chief".into()] }, ..ctx };
         let s2 = instructions(&ctx2);
-        assert!(!s2.contains("PRIMARY"));
+        assert!(!s2.contains("primary bot"));
+        assert!(s2.contains("You report to Chief (@chief, Chief of Staff)"));
+        assert!(s2.contains("you can message @chief"), "{s2}");
         assert!(s2.contains("HANDOFF @slug"));
         assert!(s2.contains("reply with exactly PASS"));
-        assert!(s2.contains("- Chief (@chief), primary"));
+        assert!(s2.contains("- Chief (@chief), Chief of Staff: Coordinates everything."));
     }
 
     #[test]

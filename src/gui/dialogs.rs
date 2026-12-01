@@ -17,6 +17,9 @@ pub struct NewBotDraft {
     pub avatar: Avatar,
     pub primary: bool,
     pub routines: Vec<crate::templates::RoutineTemplate>,
+    /// Role and manager; None picks the defaults (reports to the Chief of Staff).
+    pub role: Option<crate::org::Role>,
+    pub reports_to: Option<BotId>,
 }
 
 impl NewBotDraft {
@@ -28,6 +31,8 @@ impl NewBotDraft {
             avatar: t.avatar.clone(),
             primary,
             routines: t.routines.clone(),
+            role: None,
+            reports_to: None,
         }
     }
 }
@@ -42,6 +47,8 @@ pub struct GroupDraft {
 pub enum AvatarTab {
     #[default]
     Bot,
+    /// A Hermes pet (petdex spritesheet).
+    Pet,
     Upload,
 }
 
@@ -50,11 +57,23 @@ pub struct AvatarDraft {
     pub tab: AvatarTab,
     pub avatar: Avatar,
     pub path: String,
+    /// Which animation the preview plays.
+    pub preview: crate::character::PetState,
+    /// The pet picked on the Pet tab.
+    pub pet: Option<String>,
+    pub pet_path: String,
 }
 
 impl AvatarDraft {
     pub fn from(a: &Avatar) -> Self {
-        Self { tab: AvatarTab::Bot, avatar: Avatar { image: None, ..a.clone() }, path: String::new() }
+        Self {
+            tab: if a.pet.is_some() { AvatarTab::Pet } else { AvatarTab::Bot },
+            avatar: Avatar { image: None, pet: None, ..a.clone() },
+            path: String::new(),
+            preview: crate::character::PetState::Idle,
+            pet: a.pet.clone(),
+            pet_path: String::new(),
+        }
     }
 }
 
@@ -195,7 +214,51 @@ impl CrewApp {
                         .color(p.muted),
                     );
                 }
-                ui.checkbox(&mut nb.primary, "Make this my primary bot (chief of staff)");
+                {
+                    use crate::org::Role;
+                    let role = if nb.primary { Role::Chief } else { nb.role.unwrap_or_default() };
+                    let chief = self.bots.iter().find(|b| b.primary).map(|b| b.name.clone());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Role").small().color(p.muted));
+                        let r = egui::ComboBox::from_id_salt("new-bot-role").selected_text(role.label()).show_ui(ui, |ui| {
+                            for r in crate::org::ROLES {
+                                if ui.selectable_label(role == r, r.label()).on_hover_text(r.duties()).clicked() {
+                                    nb.primary = r == Role::Chief;
+                                    nb.role = Some(r);
+                                }
+                            }
+                        });
+                        super::a11y_label(&r.response, "New bot role");
+                        if !nb.primary && !self.bots.is_empty() {
+                            ui.label(RichText::new("Reports to").small().color(p.muted));
+                            let current = nb
+                                .reports_to
+                                .and_then(|m| self.bot(m))
+                                .map(|m| m.name.clone())
+                                .or(chief.clone())
+                                .unwrap_or_else(|| "Nobody".into());
+                            let choices: Vec<(BotId, String)> = {
+                                let org = crate::org::Org::new(&self.bots);
+                                org.tree().into_iter().map(|(d, b)| (b.id, format!("{}{}", "  ".repeat(d), b.name))).collect()
+                            };
+                            let r = egui::ComboBox::from_id_salt("new-bot-manager").selected_text(current).show_ui(ui, |ui| {
+                                for (id, name) in &choices {
+                                    if ui.selectable_label(nb.reports_to == Some(*id), name).clicked() {
+                                        nb.reports_to = Some(*id);
+                                    }
+                                }
+                            });
+                            super::a11y_label(&r.response, "New bot manager");
+                        }
+                    });
+                    if role == Role::Chief && chief.is_some() {
+                        ui.label(
+                            RichText::new(format!("{} becomes a Lead reporting to this bot.", chief.unwrap_or_default()))
+                                .small()
+                                .color(p.warn),
+                        );
+                    }
+                }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!nb.name.trim().is_empty(), egui::Button::new(RichText::new("Create").strong())).clicked() {
                         let t = BotTemplate {
@@ -210,6 +273,17 @@ impl CrewApp {
                             Ok(b) => {
                                 if nb.primary {
                                     let _ = self.engine.set_primary(b.id);
+                                } else if nb.role.is_some() || nb.reports_to.is_some() {
+                                    let mut nbot = b.clone();
+                                    if let Some(r) = nb.role {
+                                        nbot.role = r;
+                                    }
+                                    if nb.reports_to.is_some() {
+                                        nbot.reports_to = nb.reports_to;
+                                    }
+                                    if let Err(e) = self.engine.update_bot(&nbot) {
+                                        self.toast(format!("{e:#}"));
+                                    }
                                 }
                                 self.refresh(true);
                                 self.open_bot(b.id);
@@ -263,15 +337,100 @@ impl CrewApp {
             Dialog::Avatar(bot, ad) => modal(&ctx, "Picture", 460.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut ad.tab, AvatarTab::Bot, "Bot");
+                    ui.selectable_value(&mut ad.tab, AvatarTab::Pet, "Hermes pet");
                     ui.selectable_value(&mut ad.tab, AvatarTab::Upload, "Upload");
                 });
                 match ad.tab {
                     AvatarTab::Bot => {
                         ui.vertical_centered(|ui| {
-                            avatar::show(ui, &ad.avatar, 96.0, &mut self.images, &dir);
+                            avatar::show_state(ui, &ad.avatar, 112.0, ad.preview, &mut self.images, &dir);
                         });
+                        preview_picker(ui, &mut ad.preview);
                         shape_color_picker(ui, &mut ad.avatar);
                         ui.checkbox(&mut ad.avatar.face, "Face");
+                        ui.checkbox(&mut ad.avatar.hermes_pet, "Also use it as this bot's pet in Hermes")
+                            .on_hover_text("Crew renders a petdex spritesheet into the bot's Hermes profile and turns on display.pet");
+                    }
+                    AvatarTab::Pet => {
+                        let crew_pets = crate::pets::list(&self.paths.pets());
+                        let hermes_pets: Vec<crate::pets::PetInfo> = self
+                            .engine
+                            .config()
+                            .hermes_home(&self.paths)
+                            .map(|h| crate::pets::hermes_pets(&h))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|hp| !hp.slug.starts_with("crew-") && !crew_pets.iter().any(|c| c.slug == hp.slug))
+                            .collect();
+                        if let Some(slug) = &ad.pet {
+                            let preview = Avatar { pet: Some(slug.clone()), ..ad.avatar.clone() };
+                            ui.vertical_centered(|ui| {
+                                avatar::show_state(ui, &preview, 112.0, ad.preview, &mut self.images, &dir);
+                            });
+                            preview_picker(ui, &mut ad.preview);
+                        }
+                        ui.label(RichText::new("Your pets").strong());
+                        if crew_pets.is_empty() {
+                            ui.label(RichText::new("None yet. Import one from Hermes or a petdex folder below.").small().color(p.muted));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for pet in &crew_pets {
+                                let a = Avatar { pet: Some(pet.slug.clone()), ..ad.avatar.clone() };
+                                let sel = ad.pet.as_deref() == Some(pet.slug.as_str());
+                                ui.vertical(|ui| {
+                                    let r = avatar::show_state(ui, &a, 56.0, crate::character::PetState::Idle, &mut self.images, &dir);
+                                    if sel {
+                                        ui.painter().rect_stroke(
+                                            r.rect.expand(2.0),
+                                            8.0,
+                                            egui::Stroke::new(2.0, p.accent),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    if r.on_hover_text(&pet.description).clicked() {
+                                        ad.pet = Some(pet.slug.clone());
+                                    }
+                                    ui.label(RichText::new(&pet.name).small());
+                                });
+                            }
+                        });
+                        if !hermes_pets.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("In your Hermes home").strong());
+                            for hp in &hermes_pets {
+                                ui.horizontal(|ui| {
+                                    ui.label(&hp.name);
+                                    if ui.small_button(format!("Import {}", hp.name)).clicked() {
+                                        match crate::pets::import(&hp.dir, &self.paths.pets()) {
+                                            Ok(slug) => ad.pet = Some(slug),
+                                            Err(e) => err = Some(format!("{e:#}")),
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Import a petdex pet: a folder with pet.json and a spritesheet, or a spritesheet image (192×208 frames).",
+                            )
+                            .small()
+                            .color(p.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut ad.pet_path).hint_text("/path/to/pet").desired_width(300.0));
+                            super::a11y_label(&r, "Pet folder");
+                            if ui.add_enabled(!ad.pet_path.trim().is_empty(), egui::Button::new("Import")).clicked() {
+                                match crate::pets::import(&crate::config::expand_path(&ad.pet_path), &self.paths.pets()) {
+                                    Ok(slug) => {
+                                        self.images.forget(&slug);
+                                        ad.pet = Some(slug);
+                                        ad.pet_path.clear();
+                                    }
+                                    Err(e) => err = Some(format!("{e:#}")),
+                                }
+                            }
+                        });
                     }
                     AvatarTab::Upload => {
                         ui.label(
@@ -432,7 +591,11 @@ impl CrewApp {
     fn set_avatar(&mut self, bot: BotId, ad: &AvatarDraft) -> anyhow::Result<()> {
         let mut b = self.bot(bot).cloned().ok_or_else(|| anyhow::anyhow!("no such bot"))?;
         match ad.tab {
-            AvatarTab::Bot => b.avatar = Avatar { image: None, ..ad.avatar.clone() },
+            AvatarTab::Bot => b.avatar = Avatar { image: None, pet: None, ..ad.avatar.clone() },
+            AvatarTab::Pet => {
+                let slug = ad.pet.clone().ok_or_else(|| anyhow::anyhow!("pick a pet first"))?;
+                b.avatar = Avatar { image: None, pet: Some(slug), hermes_pet: false, ..ad.avatar.clone() };
+            }
             AvatarTab::Upload => {
                 let src = crate::config::expand_path(&ad.path);
                 let meta = std::fs::metadata(&src).map_err(|e| anyhow::anyhow!("{}: {e}", src.display()))?;
@@ -450,6 +613,7 @@ impl CrewApp {
                     self.images.forget(old);
                 }
                 b.avatar.image = Some(name);
+                b.avatar.pet = None;
             }
         }
         self.engine.update_bot(&b)
@@ -770,6 +934,16 @@ fn shape_color_picker(ui: &mut Ui, a: &mut Avatar) {
             if r.clicked() {
                 a.color = *c;
             }
+        }
+    });
+}
+
+/// Chips to preview each animation.
+fn preview_picker(ui: &mut Ui, state: &mut crate::character::PetState) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Preview").small());
+        for st in crate::character::ALL_STATES {
+            ui.selectable_value(state, st, RichText::new(st.label()).small());
         }
     });
 }
